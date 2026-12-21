@@ -1,0 +1,12 @@
+schema = 1
+
+[[program]]
+name = "caim"
+kind = "lib"
+product = true
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["ccid", "check", "--repo", ".", "--check", "caim-release-build"]
+
+[program.artifacts]
+linux-x86_64 = "caim-v{version}.tar.gz"
