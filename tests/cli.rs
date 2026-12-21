@@ -315,6 +315,57 @@ fn review_pairs_across_maker_families() {
 }
 
 #[test]
+fn review_parses_comma_separated_builders_without_catalogue() {
+    // `review` reads no catalogue: empty directories are enough, and `--builders`
+    // is one comma-delimited argument parsed into several makers.
+    let dir = tempfile::tempdir().unwrap();
+    let (v, a, p) = dirs(dir.path());
+
+    // A Neon co-builder blocks the Neon reviewer even for a Muse primary builder.
+    let out = run_caim(
+        &v,
+        &a,
+        &p,
+        &[
+            "review",
+            "--builder",
+            "go",
+            "--builders",
+            "go,neon-high",
+            "--tier",
+            "neon",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("refused "), "{stdout}");
+
+    // The same list without the Neon co-builder assigns the Neon pilot.
+    let out = run_caim(
+        &v,
+        &a,
+        &p,
+        &[
+            "review",
+            "--builder",
+            "go",
+            "--builders",
+            "go,muse-go",
+            "--tier",
+            "neon",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout.trim(), "assign reviewer=neon-google-plan tier=neon");
+}
+
+#[test]
 fn check_rejects_missing_vocab_kind_and_invalid_deadline_errors() {
     let bad_dir = tempfile::tempdir().unwrap();
     write_catalogue(bad_dir.path(), true, "unrelated-kind");

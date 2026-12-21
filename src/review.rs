@@ -32,10 +32,12 @@ impl MakerFamily {
         let n = name.trim().to_ascii_lowercase();
         if n.starts_with("muse-") || n.contains("claude") {
             MakerFamily::Muse
+        } else if n.starts_with("neon") {
+            // Checked before `google`: the Neon pilot is served on the Google plan, so
+            // its names carry both words and the maker is Neon.
+            MakerFamily::Neon
         } else if n.contains("google") || n == "agy" || n.starts_with("gemini-") {
             MakerFamily::Google
-        } else if n.starts_with("neon") {
-            MakerFamily::Neon
         } else if is_free_pool_name(&n) {
             MakerFamily::Free
         } else if n == "go" {
@@ -49,12 +51,10 @@ impl MakerFamily {
 
 /// Known free-pool maker names.
 fn is_free_pool_name(name: &str) -> bool {
-    matches!(
-        name,
-        "auto" | "free-router" | "kilo-auto" | "hyd" | "savant"
-    ) || name.starts_with("nemotron-")
+    matches!(name, "auto" | "free-router" | "kilo-auto" | "hyd")
+        || name.starts_with("nemotron-")
         || name.starts_with("north-mini-")
-        || name.starts_with("savant-")
+        || name.starts_with("savant")
         || name.starts_with("fla-")
 }
 
@@ -213,7 +213,12 @@ mod tests {
 
     #[test]
     fn free_builder_assignable_on_all_tiers() {
-        for builder in ["fla-auto", "nemotron-3-super-120b"] {
+        for builder in [
+            "fla-auto",
+            "nemotron-3-super-120b",
+            "savant",
+            "savant-1.4-free",
+        ] {
             for tier in [ReviewTier::Routine, ReviewTier::Critical, ReviewTier::Neon] {
                 let plan = plan_review(&req(builder, &[builder], tier));
                 assert!(
@@ -232,6 +237,37 @@ mod tests {
         assert_eq!(
             assigned(&plan),
             Some(("notebook-sonnet (claude)", ReviewTier::Routine))
+        );
+    }
+
+    #[test]
+    fn neon_names_classify_as_neon_not_google() {
+        for name in ["neon", "neon-high", "neon-google-plan"] {
+            assert_eq!(MakerFamily::of(name), MakerFamily::Neon, "{name}");
+        }
+        // The Neon pilot is Google-served, so a Neon reviewer is excluded for a Neon
+        // builder, a Google builder, and vice versa.
+        for builder in ["neon", "neon-high", "agy", "gemini-4-neon-high"] {
+            let plan = plan_review(&req(builder, &[], ReviewTier::Neon));
+            assert!(
+                matches!(plan, ReviewPlan::Refused { .. }),
+                "{builder} / neon must refuse, got {plan:?}"
+            );
+        }
+        // A Muse builder may still take the Neon reviewer.
+        let plan = plan_review(&req("go", &[], ReviewTier::Neon));
+        assert_eq!(
+            assigned(&plan),
+            Some(("neon-google-plan", ReviewTier::Neon))
+        );
+    }
+
+    #[test]
+    fn neon_builder_in_builders_list_blocks_neon_reviewer() {
+        let plan = plan_review(&req("go", &["go", "neon-high"], ReviewTier::Neon));
+        assert!(
+            matches!(plan, ReviewPlan::Refused { .. }),
+            "a Neon co-builder must block the Neon reviewer, got {plan:?}"
         );
     }
 
