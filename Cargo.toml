@@ -16,8 +16,8 @@ clap = { version = "4.6.10", features = ["derive"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"
-cai-o = { git = "https://git.corbet.ch/corbet-ai/caio.git", rev = "4720f433850c8b6c27bed8535083bd5818466e52", package = "cai-o" }
-cai-s = { git = "https://git.corbet.ch/corbet-ai/cais.git", rev = "416a6ded28cc8f7d096de9898b5307265b753c5e", package = "cai-s" }
+caio = { git = "https://git.corbet.ch/corbet-ai/caio.git", rev = "d6fecc90c53d4a77af327e9c6a0f20a80dd0a23a", version = "0.1.0" }
+cais = { git = "https://git.corbet.ch/corbet-ai/cais.git", rev = "2f21b076a2db6d7b4955d6fb192c7a931ae4a80c", version = "0.1.0" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

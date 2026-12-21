@@ -14,7 +14,7 @@ Matching for `cai` (letter `m` of `corbet-ai`).
 
 ## Dependencies
 
-`cai-s` comes from `corbet-ai/cais` and `cai-o` from `corbet-ai/caio`, both rev-pinned git dependencies.
+`cais` comes from `corbet-ai/cais` and `caio` from `corbet-ai/caio`, both rev-pinned git dependencies.
 
 ## Binary
 

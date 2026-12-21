@@ -6,7 +6,7 @@ use cai_m::{
     Catalog, Decision, Order, OrderType, PriceLimit, ReviewPlan, ReviewRequest, ReviewTier, Zone,
     match_order, plan_review,
 };
-use cai_s::{Ledger, default_state_dir, now_secs};
+use cais::{Ledger, default_state_dir, now_secs};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
@@ -69,11 +69,11 @@ enum Cmd {
         /// Minimum context window in tokens.
         #[arg(long)]
         min_context: Option<u64>,
-        /// State directory for read-only ledger snapshot; defaults via `cai_s::default_state_dir`
+        /// State directory for read-only ledger snapshot; defaults via `cais::default_state_dir`
         /// (`$XDG_STATE_HOME/cai`, then `$HOME/.local/state/cai`, else `.cai-state`; read-only, never created).
         #[arg(long)]
         state_dir: Option<PathBuf>,
-        /// Override current Unix epoch seconds (defaults to `cai_s::now_secs()`).
+        /// Override current Unix epoch seconds (defaults to `cais::now_secs()`).
         #[arg(long)]
         now: Option<u64>,
     },

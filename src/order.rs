@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use anyhow::{Result, bail};
-use cai_o::{ObservationStatus, PoolObservation};
-use cai_s::{Ledger, LedgerSnapshot, SlotPlan};
+use caio::{ObservationStatus, PoolObservation};
+use cais::{Ledger, LedgerSnapshot, SlotPlan};
 use serde::{Deserialize, Serialize};
 
 use crate::data::{BillingForm, Catalog, Offer, PoolDecl, TierProfile, Zone};
@@ -76,7 +76,7 @@ pub fn evaluate_pool_capacity(
             ),
         };
     }
-    let Some(obs_epoch) = cai_o::time::parse_rfc3339(&o.observed_at) else {
+    let Some(obs_epoch) = caio::time::parse_rfc3339(&o.observed_at) else {
         return PoolCapacity::Unknown {
             reason: format!("pool {} capacity unknown: invalid observed_at", decl.id),
         };
@@ -367,7 +367,7 @@ pub fn match_order_excluding_access(
     let deadline_epoch = order
         .deadline
         .as_deref()
-        .and_then(cai_o::time::parse_rfc3339);
+        .and_then(caio::time::parse_rfc3339);
     if order.order_type == OrderType::DeadlineThenUpgrade
         && order.deadline.is_some()
         && deadline_epoch.is_none()
@@ -701,7 +701,7 @@ fn evaluate_offer_pools(
     let mut plans: Vec<SlotPlan> = Vec::with_capacity(offer.quota_pools.len());
     let mut resets: Vec<(u64, String)> = Vec::new();
     // Lanes belong to the offer: read from the SAME read-only snapshot using the SAME
-    // counting/busy predicate as admission (`cai-s`), never the pool total and never
+    // counting/busy predicate as admission (`cais`), never the pool total and never
     // mutating disk. A balance still belongs to the pool (per-pool `active_units` below).
     let offer_key = offer_key_of(offer);
     let offer_busy = snapshot.is_offer_busy(&offer_key, offer.lanes);
@@ -734,7 +734,7 @@ fn evaluate_offer_pools(
             PoolCapacity::Known { available, .. } => {
                 if let Some(o) = obs
                     && let Some(r) = &o.resets_at
-                    && let Some(ep) = cai_o::time::parse_rfc3339(r)
+                    && let Some(ep) = caio::time::parse_rfc3339(r)
                 {
                     resets.push((ep, r.clone()));
                 }
@@ -786,7 +786,7 @@ fn evaluate_offer_pools(
 
     // Check active per-offer exhaustion (AFTER unknown capacity check so unknown > exhausted).
     if !blocked_by_unknown && let Some(ex) = snapshot.offer_exhausted(&offer_key, now_secs) {
-        let reset_s = cai_o::time::format_rfc3339(ex.until_epoch);
+        let reset_s = caio::time::format_rfc3339(ex.until_epoch);
         resets.push((ex.until_epoch, reset_s.clone()));
         blocked_reason.get_or_insert_with(|| {
             format!(
@@ -837,7 +837,7 @@ fn evaluate_offer_pools(
                 }
                 Some((left, resets_at, pool_id)) if left <= floor.min_percent => {
                     if let Some(r) = resets_at
-                        && let Some(ep) = cai_o::time::parse_rfc3339(r)
+                        && let Some(ep) = caio::time::parse_rfc3339(r)
                     {
                         resets.push((ep, r.to_owned()));
                     }
@@ -1580,7 +1580,7 @@ model = "sonnet"
             protected_reserve: 0.0,
             left: Some(left),
             resets_at: resets_at.map(str::to_owned),
-            observed_at: cai_o::time::format_rfc3339(TEST_NOW),
+            observed_at: caio::time::format_rfc3339(TEST_NOW),
             age_secs: 0,
             source: "mock".into(),
             status: ObservationStatus::Ok,
@@ -1682,7 +1682,7 @@ model = "sonnet"
         failed.left = None;
 
         let mut stale = fresh_obs("claude-main/session", 90.0, None);
-        stale.observed_at = cai_o::time::format_rfc3339(TEST_NOW - 1200); // 20 min > 15 min default
+        stale.observed_at = caio::time::format_rfc3339(TEST_NOW - 1200); // 20 min > 15 min default
         stale.age_secs = 1200;
 
         let mut priv_o = base_order("agentic-coding");
@@ -2218,7 +2218,7 @@ model = "gemini-4-neon"
 
         // Seed 4 live reservations holding all 4 lanes of google-pilot/gemini-4-neon/opencode-pilot
         // (using current live process identity with distinct order_ids).
-        let proc = cai_s::HolderProcess::current().unwrap();
+        let proc = cais::HolderProcess::current().unwrap();
         let reservations: Vec<serde_json::Value> = (1..=4)
             .map(|i| {
                 serde_json::json!({
@@ -2335,9 +2335,9 @@ model = "m-std"
 
         let cat = Catalog::load(&v, &a, &dir.path().join("p")).unwrap();
         let ledger = Ledger::new(dir.path().join("state"));
-        let proc = cai_s::HolderProcess::current().unwrap();
+        let proc = cais::HolderProcess::current().unwrap();
         let res = ledger
-            .take(&cai_s::TakeRequest {
+            .take(&cais::TakeRequest {
                 pool: "acc1/pool".into(),
                 units: 1.0,
                 holder: "cai-run:a1".into(),
@@ -2353,7 +2353,7 @@ model = "m-std"
                 floors: Vec::new(),
             })
             .unwrap();
-        assert!(matches!(res, cai_s::TakeOutcome::Granted(_)));
+        assert!(matches!(res, cais::TakeOutcome::Granted(_)));
 
         // wait -> Decision::Wait (no reset cap)
         let mut o_wait = base_order("rote");

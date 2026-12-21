@@ -6,8 +6,8 @@
 mod common;
 
 use cai_m::{Catalog, Decision, Order, OrderType, PriceLimit, Zone, match_order};
-use cai_o::{ObservationStatus, PoolObservation};
-use cai_s::Ledger;
+use caio::{ObservationStatus, PoolObservation};
+use cais::Ledger;
 use common::{ACCESS, ACCOUNT, KIND, MODEL, POOL, dirs};
 
 fn order() -> Order {
@@ -98,7 +98,7 @@ fn stale_observation_yields_no_take() {
         protected_reserve: 0.0,
         left: Some(90.0),
         resets_at: None,
-        observed_at: cai_o::time::format_rfc3339(stale_at),
+        observed_at: caio::time::format_rfc3339(stale_at),
         age_secs: 7200,
         source: "test".into(),
         status: ObservationStatus::Ok,

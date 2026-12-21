@@ -6,7 +6,7 @@ use std::fmt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use cai_o::{ObserverConfig, PoolTarget};
+use caio::{ObserverConfig, PoolTarget};
 use serde::{Deserialize, Serialize};
 
 use crate::kinds::{KindEntry, load_kinds_vocab};
@@ -99,7 +99,7 @@ pub enum BriefVia {
     FileArg,
 }
 
-/// Harness stdout format (stored as string to avoid a dependency cycle with `cai-h`).
+/// Harness stdout format (stored as string to avoid a dependency cycle with `caih`).
 fn default_output() -> String {
     "text".into()
 }
@@ -121,7 +121,7 @@ fn default_unit() -> String {
 }
 
 fn default_max_age_secs() -> u64 {
-    cai_o::DEFAULT_MAX_AGE_SECS
+    caio::DEFAULT_MAX_AGE_SECS
 }
 
 fn default_unmeasured() -> String {
@@ -142,7 +142,7 @@ fn default_retry_after_secs() -> u64 {
 pub struct OfferFloor {
     /// Order kind (e.g. `"planning"`) or `"*"` for all kinds.
     pub kind: String,
-    pub meter: cai_o::MeterKind,
+    pub meter: caio::MeterKind,
     pub min_percent: f64,
 }
 
@@ -151,7 +151,7 @@ pub struct OfferFloor {
 #[serde(deny_unknown_fields)]
 pub struct AccountFloor {
     pub kind: String,
-    pub meter: cai_o::MeterKind,
+    pub meter: caio::MeterKind,
     pub min_percent: f64,
     #[serde(default)]
     pub models: Vec<String>,
@@ -794,14 +794,14 @@ impl Catalog {
         Ok(())
     }
 
-    /// Build `PoolTarget`s for `cai-o::observe_all` in declared `account_order`.
+    /// Build `PoolTarget`s for `caio::observe_all` in declared `account_order`.
     pub fn pool_targets(&self) -> Vec<PoolTarget> {
         let mut out = Vec::new();
         for acc_name in self.ordered_account_names() {
             let acc = &self.accounts[acc_name];
             for p in &acc.pools {
                 let observer = p.observer.clone().unwrap_or(ObserverConfig {
-                    kind: cai_o::ObserverKind::None,
+                    kind: caio::ObserverKind::None,
                     provider: None,
                     group: None,
                     argv: vec![],
