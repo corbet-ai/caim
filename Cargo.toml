@@ -1,0 +1,20 @@
+[package]
+name = "cai-m"
+version = "0.1.0"
+edition = "2024"
+description = "Matching: vendor/account/profile data, derived offers, order contract and matching"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+cai-o = { git = "https://git.corbet.ch/corbet-ai/cai.git", rev = "36b3081462757b2492fa0b90485d70f60c9916ba", package = "cai-o" }
+cai-s = { git = "https://git.corbet.ch/corbet-ai/cais.git", rev = "416a6ded28cc8f7d096de9898b5307265b753c5e", package = "cai-s" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[workspace]

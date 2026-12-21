@@ -1,0 +1,2411 @@
+//! Root order contract and matching (`m`) without ranking logic.
+//!
+//! Matching strictly follows the declared tier ladder and declared candidate order in
+//! `p/kinds/<kind>.toml`. Smart ranking/optimisation belongs outside `cai`.
+//!
+//! Fail-closed rules:
+//! - Every pool on an offer (including shared pools) must be checked and reserved.
+//! - An offer with no matching quota pool never matches.
+//! - A reading older than the pool's `max_age_secs` (default 900s), missing, or with non-`ok`
+//!   status means capacity UNKNOWN: grants no slot and matches no offer unless the pool is
+//!   declared `unmetered = true`.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use anyhow::{Result, bail};
+use cai_o::{ObservationStatus, PoolObservation};
+use cai_s::{Ledger, LedgerSnapshot, SlotPlan};
+use serde::{Deserialize, Serialize};
+
+use crate::data::{BillingForm, Catalog, Offer, PoolDecl, TierProfile, Zone};
+
+/// Result of evaluating a single pool's current capacity under fail-closed age/status rules.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PoolCapacity {
+    Known {
+        available: f64,
+        unmetered: bool,
+        /// Observation epoch seconds when `!unmetered`, or `None` when `unmetered`.
+        observed_at: Option<u64>,
+    },
+    Unknown {
+        reason: String,
+    },
+}
+
+/// Evaluate a declared pool's spendable capacity at `now_secs`.
+///
+/// Fails closed (returns `PoolCapacity::Unknown`) whenever:
+/// - the pool is metered (`!decl.unmetered`) and no observation exists,
+/// - observation `status != ObservationStatus::Ok`,
+/// - `observed_at` is missing/invalid or age exceeds `decl.max_age_secs`, or
+/// - `left` is missing or non-finite/negative.
+pub fn evaluate_pool_capacity(
+    decl: &PoolDecl,
+    obs: Option<&PoolObservation>,
+    now_secs: u64,
+) -> PoolCapacity {
+    if decl.unmetered {
+        return PoolCapacity::Known {
+            available: decl.capacity,
+            unmetered: true,
+            observed_at: None,
+        };
+    }
+    let Some(o) = obs else {
+        return PoolCapacity::Unknown {
+            reason: format!("pool {} capacity unknown: no observation", decl.id),
+        };
+    };
+    if o.status != ObservationStatus::Ok {
+        let status_label = match o.status {
+            ObservationStatus::Ok => "ok",
+            ObservationStatus::NoMeter => "no_meter",
+            ObservationStatus::ActivityOnly => "activity_only",
+            ObservationStatus::Error => "error",
+        };
+        let detail = match &o.error {
+            Some(err) => format!("{status_label} ({err})"),
+            None => status_label.to_owned(),
+        };
+        return PoolCapacity::Unknown {
+            reason: format!(
+                "pool {} capacity unknown: observation status {detail}",
+                decl.id
+            ),
+        };
+    }
+    let Some(obs_epoch) = cai_o::time::parse_rfc3339(&o.observed_at) else {
+        return PoolCapacity::Unknown {
+            reason: format!("pool {} capacity unknown: invalid observed_at", decl.id),
+        };
+    };
+    let age = now_secs.saturating_sub(obs_epoch).max(o.age_secs);
+    if age > decl.max_age_secs {
+        return PoolCapacity::Unknown {
+            reason: format!(
+                "pool {} capacity unknown: reading age {}s exceeds max_age {}s",
+                decl.id, age, decl.max_age_secs
+            ),
+        };
+    }
+    let effective_observed_at = obs_epoch.min(now_secs.saturating_sub(o.age_secs));
+    match o.left {
+        Some(v) if v.is_finite() && v >= 0.0 => PoolCapacity::Known {
+            available: v,
+            unmetered: false,
+            observed_at: Some(effective_observed_at),
+        },
+        _ => PoolCapacity::Unknown {
+            reason: format!(
+                "pool {} capacity unknown: missing remaining balance",
+                decl.id
+            ),
+        },
+    }
+}
+
+/// How an order reacts when its requested tier has no available slot right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OrderType {
+    /// Take the first available offer across the ladder (requested tier first).
+    #[default]
+    NowAnyTier,
+    /// Stay strictly on the requested tier; wait for a reset if exhausted.
+    ThisTierWait,
+    /// Wait on the requested tier if a reset arrives by `deadline`; otherwise upgrade tier.
+    DeadlineThenUpgrade,
+}
+
+impl fmt::Display for OrderType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OrderType::NowAnyTier => f.write_str("now-any-tier"),
+            OrderType::ThisTierWait => f.write_str("this-tier-wait"),
+            OrderType::DeadlineThenUpgrade => f.write_str("deadline-then-upgrade"),
+        }
+    }
+}
+
+/// Price ceiling on an order.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PriceLimit {
+    FreeOnly,
+    IncludedOnly,
+    MaxUsdPerMtok(f64),
+    #[default]
+    Any,
+}
+
+impl PriceLimit {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let s = raw.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "free" | "free-only" => Ok(PriceLimit::FreeOnly),
+            "included" | "included-only" => Ok(PriceLimit::IncludedOnly),
+            "any" => Ok(PriceLimit::Any),
+            _ => {
+                if let Some(num) = s.strip_prefix("max:") {
+                    let v: f64 = num.parse()?;
+                    if !v.is_finite() || v < 0.0 {
+                        bail!("invalid price limit {raw:?}");
+                    }
+                    Ok(PriceLimit::MaxUsdPerMtok(v))
+                } else {
+                    bail!(
+                        "unknown price limit {raw:?} (expected free-only|included-only|any|max:N)"
+                    )
+                }
+            }
+        }
+    }
+
+    pub fn allows(&self, offer: &Offer) -> bool {
+        match self {
+            PriceLimit::FreeOnly => offer.form == BillingForm::Free,
+            PriceLimit::IncludedOnly => matches!(
+                offer.form,
+                BillingForm::Free | BillingForm::Subscription | BillingForm::Credits
+            ),
+            PriceLimit::MaxUsdPerMtok(cap) => match offer.form {
+                BillingForm::Free | BillingForm::Subscription | BillingForm::Credits => true,
+                BillingForm::Metered => offer
+                    .price_input_per_mtok
+                    .zip(offer.price_output_per_mtok)
+                    .is_some_and(|(i, o)| i <= *cap && o <= *cap),
+            },
+            PriceLimit::Any => true,
+        }
+    }
+}
+
+impl fmt::Display for PriceLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PriceLimit::FreeOnly => f.write_str("free-only"),
+            PriceLimit::IncludedOnly => f.write_str("included-only"),
+            PriceLimit::MaxUsdPerMtok(v) => write!(f, "max:{v}"),
+            PriceLimit::Any => f.write_str("any"),
+        }
+    }
+}
+
+/// The root `cai` order contract.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Order {
+    pub kind: String,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub order_type: OrderType,
+    /// Optional RFC 3339 UTC deadline (used by `deadline-then-upgrade`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<String>,
+    pub zone: Zone,
+    #[serde(default)]
+    pub price_limit: PriceLimit,
+    #[serde(default)]
+    pub tools: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_context_tokens: Option<u64>,
+    #[serde(default)]
+    pub exclude_makers: Vec<String>,
+    /// Reviewer orders: only offers whose maker differs from this maker are eligible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_maker: Option<String>,
+    #[serde(default = "default_true")]
+    pub runnable_only: bool,
+    #[serde(default = "default_units")]
+    pub units: f64,
+    #[serde(default = "default_holder")]
+    pub holder: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_units() -> f64 {
+    1.0
+}
+fn default_holder() -> String {
+    "dry-run".into()
+}
+
+/// Why a candidate was skipped during matching.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkippedOffer {
+    pub account: String,
+    pub model: String,
+    pub tier: String,
+    pub reason: String,
+}
+
+/// Outcome of matching an order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Decision {
+    Take {
+        tier: String,
+        account: String,
+        model: String,
+        pool: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pools: Vec<String>,
+    },
+    Upgrade {
+        from_tier: String,
+        to_tier: String,
+        account: String,
+        model: String,
+        pool: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pools: Vec<String>,
+    },
+    Wait {
+        tier: String,
+        earliest_reset_at: Option<String>,
+        reason: String,
+    },
+    NoEligible {
+        reason: String,
+    },
+}
+
+/// Complete dry-run / matching plan.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchPlan {
+    pub order: Order,
+    pub resolved_tier: String,
+    pub eligible_offers: Vec<Offer>,
+    pub skipped: Vec<SkippedOffer>,
+    pub decision: Decision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_offer: Option<Offer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_slot: Option<SlotPlan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_slots: Vec<SlotPlan>,
+}
+
+/// Match `order` strictly in declared tier/candidate order (no ranking logic).
+pub fn match_order(
+    catalog: &Catalog,
+    order: &Order,
+    observations: &[PoolObservation],
+    ledger: &Ledger,
+    now_secs: u64,
+) -> Result<MatchPlan> {
+    match_order_excluding(catalog, order, observations, ledger, now_secs, &[])
+}
+
+/// Match `order` strictly in declared tier/candidate order, excluding any `(account, model)` pairs
+/// in `skip_offers` (e.g. already attempted on attempt 1 or lost a concurrent slot race).
+pub fn match_order_excluding(
+    catalog: &Catalog,
+    order: &Order,
+    observations: &[PoolObservation],
+    ledger: &Ledger,
+    now_secs: u64,
+    skip_offers: &[(String, String)],
+) -> Result<MatchPlan> {
+    match_order_excluding_access(
+        catalog,
+        order,
+        observations,
+        ledger,
+        now_secs,
+        skip_offers,
+        &[],
+    )
+}
+
+/// As [`match_order_excluding`], also skipping exact `(account, model, access)` offers already
+/// attempted (step-up may retry the same account/model through a different access path).
+pub fn match_order_excluding_access(
+    catalog: &Catalog,
+    order: &Order,
+    observations: &[PoolObservation],
+    ledger: &Ledger,
+    now_secs: u64,
+    skip_offers: &[(String, String)],
+    skip_access: &[(String, String, String)],
+) -> Result<MatchPlan> {
+    let Some(kp) = catalog.kinds.get(&order.kind) else {
+        bail!("unknown kind {:?}", order.kind);
+    };
+    let req_tier_id = order.tier.as_deref().unwrap_or(&kp.default_tier);
+    let Some(req_idx) = kp.tiers.iter().position(|t| t.id == req_tier_id) else {
+        bail!("kind {:?} has no tier {:?}", order.kind, req_tier_id);
+    };
+
+    let obs_by_pool: HashMap<&str, &PoolObservation> =
+        observations.iter().map(|o| (o.pool.as_str(), o)).collect();
+    // ONE read-only snapshot under `state.lock`: never reaps dead holders, never mutates
+    // `slots.json` or `observe-cache.json`, and gives BOTH lane counts and pool states
+    // from one consistent view using the exact same counting/busy code as admission.
+    let snapshot = ledger.snapshot_readonly()?;
+
+    let tier_sequence: Vec<(usize, &TierProfile)> = match order.order_type {
+        OrderType::ThisTierWait => vec![(req_idx, &kp.tiers[req_idx])],
+        OrderType::DeadlineThenUpgrade => kp.tiers.iter().enumerate().skip(req_idx).collect(),
+        OrderType::NowAnyTier => {
+            let mut seq = Vec::with_capacity(kp.tiers.len());
+            seq.push((req_idx, &kp.tiers[req_idx]));
+            for (i, t) in kp.tiers.iter().enumerate().skip(req_idx + 1) {
+                seq.push((i, t));
+            }
+            for (i, t) in kp.tiers.iter().enumerate().take(req_idx).rev() {
+                seq.push((i, t));
+            }
+            seq
+        }
+    };
+
+    let deadline_epoch = order
+        .deadline
+        .as_deref()
+        .and_then(cai_o::time::parse_rfc3339);
+    if order.order_type == OrderType::DeadlineThenUpgrade
+        && order.deadline.is_some()
+        && deadline_epoch.is_none()
+    {
+        bail!("invalid RFC 3339 deadline {:?}", order.deadline);
+    }
+
+    let mut eligible_offers = Vec::new();
+    let mut skipped = Vec::new();
+    let mut req_tier_known_blocked_count = 0usize;
+    let mut req_tier_lane_blocked_count = 0usize;
+    let mut req_tier_unknown_count = 0usize;
+    let mut other_tier_unknown_count = 0usize;
+    let mut req_tier_resets: Vec<(u64, String)> = Vec::new();
+
+    let mut chosen_req: Option<(Offer, Vec<SlotPlan>)> = None;
+    let mut chosen_other: Option<(String, Offer, Vec<SlotPlan>)> = None;
+
+    for (tidx, tp) in &tier_sequence {
+        let is_req_tier = *tidx == req_idx;
+        let min_ctx = order.min_context_tokens.or(tp.settings.min_context_tokens);
+
+        for cand in &tp.candidates {
+            let triple_attempted = skip_access.iter().any(|(a, m, acc)| {
+                a == &cand.account
+                    && m == &cand.model
+                    && (acc.is_empty()
+                        || cand.access.as_deref() == Some(acc.as_str())
+                        || (cand.access.is_none() && acc.is_empty()))
+            });
+            if skip_offers
+                .iter()
+                .any(|(a, m)| a == &cand.account && m == &cand.model)
+                || triple_attempted
+            {
+                skipped.push(SkippedOffer {
+                    account: cand.account.clone(),
+                    model: cand.model.clone(),
+                    tier: tp.id.clone(),
+                    reason: "already attempted".into(),
+                });
+                continue;
+            }
+
+            let Some(offer) = catalog.derive_candidate_offer(kp, tp, cand) else {
+                let reason = if catalog.is_model_disallowed(&cand.account, &cand.model) {
+                    format!(
+                        "model {} not allowed by models_allow on account {}",
+                        cand.model, cand.account
+                    )
+                } else {
+                    "could not derive offer".into()
+                };
+                skipped.push(SkippedOffer {
+                    account: cand.account.clone(),
+                    model: cand.model.clone(),
+                    tier: tp.id.clone(),
+                    reason,
+                });
+                continue;
+            };
+
+            if skip_access.iter().any(|(a, m, acc)| {
+                a == &offer.account
+                    && m == &offer.model
+                    && (acc.is_empty() || *acc == offer.access_id)
+            }) {
+                skipped.push(SkippedOffer {
+                    account: offer.account.clone(),
+                    model: offer.model.clone(),
+                    tier: tp.id.clone(),
+                    reason: "already attempted (access)".into(),
+                });
+                continue;
+            }
+            if let Some(reason) = static_reject_reason(&offer, order, min_ctx) {
+                skipped.push(SkippedOffer {
+                    account: offer.account.clone(),
+                    model: offer.model.clone(),
+                    tier: tp.id.clone(),
+                    reason,
+                });
+                continue;
+            }
+
+            // Every executable offer must map to at least one declared quota pool (fail closed on
+            // unmatched quota_group).
+            if offer.quota_pools.is_empty() {
+                skipped.push(SkippedOffer {
+                    account: offer.account.clone(),
+                    model: offer.model.clone(),
+                    tier: tp.id.clone(),
+                    reason: "no matching quota pool declared".into(),
+                });
+                continue;
+            }
+
+            // Evaluate EVERY pool on this offer (including shared pools) under fail-closed rules.
+            let eval =
+                evaluate_offer_pools(catalog, &offer, order, &obs_by_pool, &snapshot, now_secs)?;
+            if is_req_tier {
+                req_tier_resets.extend(eval.resets);
+            }
+
+            if let Some(reason) = eval.blocked_reason {
+                // Unknown capacity ALWAYS fails closed before busy-lanes/quota-wait: on a
+                // multi-pool offer, if any pool has unknown capacity we must never turn
+                // NoEligible into Decision::Wait just because lanes are full.
+                if eval.blocked_by_unknown {
+                    if is_req_tier {
+                        req_tier_unknown_count += 1;
+                    } else {
+                        other_tier_unknown_count += 1;
+                    }
+                } else if eval.blocked_by_lanes && is_req_tier {
+                    req_tier_lane_blocked_count += 1;
+                } else if is_req_tier {
+                    req_tier_known_blocked_count += 1;
+                }
+                skipped.push(SkippedOffer {
+                    account: offer.account.clone(),
+                    model: offer.model.clone(),
+                    tier: tp.id.clone(),
+                    reason,
+                });
+                continue;
+            }
+
+            eligible_offers.push(offer.clone());
+
+            if is_req_tier && chosen_req.is_none() {
+                chosen_req = Some((offer, eval.plans));
+            } else if !is_req_tier && chosen_other.is_none() {
+                chosen_other = Some((tp.id.clone(), offer, eval.plans));
+            }
+        }
+    }
+
+    req_tier_resets.sort_by_key(|(ep, _)| *ep);
+    let earliest_reset = req_tier_resets.first().map(|(_, s)| s.clone());
+    let earliest_reset_epoch = req_tier_resets.first().map(|(ep, _)| *ep);
+
+    let (decision, chosen_offer, planned_slots) = if let Some((offer, plans)) = chosen_req {
+        let pools: Vec<String> = plans.iter().map(|p| p.pool.clone()).collect();
+        let pool = pools.first().cloned();
+        (
+            Decision::Take {
+                tier: req_tier_id.to_owned(),
+                account: offer.account.clone(),
+                model: offer.model.clone(),
+                pool,
+                pools,
+            },
+            Some(offer),
+            plans,
+        )
+    } else {
+        match order.order_type {
+            OrderType::ThisTierWait => {
+                if req_tier_lane_blocked_count > 0 {
+                    (
+                        Decision::Wait {
+                            tier: req_tier_id.to_owned(),
+                            earliest_reset_at: None,
+                            reason:
+                                "requested tier offers are busy: all lanes in use; wait for a lane"
+                                    .into(),
+                        },
+                        None,
+                        Vec::new(),
+                    )
+                } else if req_tier_known_blocked_count > 0 {
+                    (
+                        Decision::Wait {
+                            tier: req_tier_id.to_owned(),
+                            earliest_reset_at: earliest_reset,
+                            reason: "requested tier has eligible offers but all pools are exhausted or protected".into(),
+                        },
+                        None,
+                        Vec::new(),
+                    )
+                } else if req_tier_unknown_count > 0 {
+                    (
+                        Decision::NoEligible {
+                            reason: format!(
+                                "tier {req_tier_id} has candidate offers but pool capacity is unknown (stale, missing, or failed observation)"
+                            ),
+                        },
+                        None,
+                        Vec::new(),
+                    )
+                } else {
+                    (
+                        Decision::NoEligible {
+                            reason: format!("no eligible offer on tier {req_tier_id}"),
+                        },
+                        None,
+                        Vec::new(),
+                    )
+                }
+            }
+            OrderType::DeadlineThenUpgrade => {
+                let wait_fits_deadline = match (earliest_reset_epoch, deadline_epoch) {
+                    (Some(r), Some(d)) => r <= d,
+                    _ => false,
+                };
+                if req_tier_known_blocked_count > 0 && wait_fits_deadline {
+                    (
+                        Decision::Wait {
+                            tier: req_tier_id.to_owned(),
+                            earliest_reset_at: earliest_reset,
+                            reason: "earliest pool reset arrives before deadline".into(),
+                        },
+                        None,
+                        Vec::new(),
+                    )
+                } else if let Some((to_tier, offer, plans)) = chosen_other {
+                    let pools: Vec<String> = plans.iter().map(|p| p.pool.clone()).collect();
+                    let pool = pools.first().cloned();
+                    (
+                        Decision::Upgrade {
+                            from_tier: req_tier_id.to_owned(),
+                            to_tier,
+                            account: offer.account.clone(),
+                            model: offer.model.clone(),
+                            pool,
+                            pools,
+                        },
+                        Some(offer),
+                        plans,
+                    )
+                } else if req_tier_known_blocked_count > 0 {
+                    (
+                        Decision::Wait {
+                            tier: req_tier_id.to_owned(),
+                            earliest_reset_at: earliest_reset,
+                            reason: "no higher-tier offer available".into(),
+                        },
+                        None,
+                        Vec::new(),
+                    )
+                } else if req_tier_unknown_count > 0 || other_tier_unknown_count > 0 {
+                    (
+                        Decision::NoEligible {
+                            reason: "all matching pools have unknown capacity (stale, missing, or failed observation)".into(),
+                        },
+                        None,
+                        Vec::new(),
+                    )
+                } else {
+                    (
+                        Decision::NoEligible {
+                            reason: "no eligible offer on requested or higher tiers".into(),
+                        },
+                        None,
+                        Vec::new(),
+                    )
+                }
+            }
+            OrderType::NowAnyTier => {
+                if let Some((to_tier, offer, plans)) = chosen_other {
+                    let pools: Vec<String> = plans.iter().map(|p| p.pool.clone()).collect();
+                    let pool = pools.first().cloned();
+                    (
+                        Decision::Upgrade {
+                            from_tier: req_tier_id.to_owned(),
+                            to_tier,
+                            account: offer.account.clone(),
+                            model: offer.model.clone(),
+                            pool,
+                            pools,
+                        },
+                        Some(offer),
+                        plans,
+                    )
+                } else if req_tier_unknown_count > 0 || other_tier_unknown_count > 0 {
+                    (
+                        Decision::NoEligible {
+                            reason: "all matching pools have unknown capacity (stale, missing, or failed observation)".into(),
+                        },
+                        None,
+                        Vec::new(),
+                    )
+                } else {
+                    (
+                        Decision::NoEligible {
+                            reason: "no eligible offer available across tier ladder".into(),
+                        },
+                        None,
+                        Vec::new(),
+                    )
+                }
+            }
+        }
+    };
+
+    let planned_slot = planned_slots.first().cloned();
+    Ok(MatchPlan {
+        order: order.clone(),
+        resolved_tier: req_tier_id.to_owned(),
+        eligible_offers,
+        skipped,
+        decision,
+        chosen_offer,
+        planned_slot,
+        planned_slots,
+    })
+}
+
+struct OfferPoolEval {
+    plans: Vec<SlotPlan>,
+    blocked_reason: Option<String>,
+    blocked_by_unknown: bool,
+    /// Blocked only because every lane of the offer is in use (a `wait` order must wait
+    /// for a lane here, never bail as ineligible).
+    blocked_by_lanes: bool,
+    resets: Vec<(u64, String)>,
+}
+
+fn evaluate_offer_pools(
+    catalog: &Catalog,
+    offer: &Offer,
+    order: &Order,
+    obs_by_pool: &HashMap<&str, &PoolObservation>,
+    snapshot: &LedgerSnapshot,
+    now_secs: u64,
+) -> Result<OfferPoolEval> {
+    let mut blocked_reason: Option<String> = None;
+    let mut blocked_by_unknown = false;
+    let mut blocked_by_lanes = false;
+    let mut plans: Vec<SlotPlan> = Vec::with_capacity(offer.quota_pools.len());
+    let mut resets: Vec<(u64, String)> = Vec::new();
+    // Lanes belong to the offer: read from the SAME read-only snapshot using the SAME
+    // counting/busy predicate as admission (`cai-s`), never the pool total and never
+    // mutating disk. A balance still belongs to the pool (per-pool `active_units` below).
+    let offer_key = offer_key_of(offer);
+    let offer_busy = snapshot.is_offer_busy(&offer_key, offer.lanes);
+    let active_lanes = if offer_busy {
+        snapshot.offer_lane_count(&offer_key)
+    } else {
+        0
+    };
+
+    for pool_id in &offer.quota_pools {
+        let Some((_, pool_decl)) = catalog.pool_decl(pool_id) else {
+            blocked_by_unknown = true;
+            blocked_reason = Some(format!("pool {pool_id} capacity unknown: undeclared pool"));
+            continue;
+        };
+        let res_state = snapshot.pool_state(pool_id);
+        if !pool_decl.unmetered && res_state.has_dead_holder {
+            blocked_by_unknown = true;
+            blocked_reason = Some(format!(
+                "pool {pool_id} capacity unknown: unsettled reservation of dead holder"
+            ));
+            continue;
+        }
+        let obs = obs_by_pool.get(pool_id.as_str()).copied();
+        match evaluate_pool_capacity(pool_decl, obs, now_secs) {
+            PoolCapacity::Unknown { reason } => {
+                blocked_by_unknown = true;
+                blocked_reason = Some(reason);
+            }
+            PoolCapacity::Known { available, .. } => {
+                if let Some(o) = obs
+                    && let Some(r) = &o.resets_at
+                    && let Some(ep) = cai_o::time::parse_rfc3339(r)
+                {
+                    resets.push((ep, r.clone()));
+                }
+                if offer_busy {
+                    blocked_by_lanes = true;
+                    blocked_reason.get_or_insert_with(|| {
+                        format!(
+                            "offer {offer_key} busy: {active_lanes}/{} lanes in use (skipped, never queued)",
+                            offer.lanes
+                        )
+                    });
+                } else if available <= 0.0 {
+                    blocked_reason
+                        .get_or_insert_with(|| format!("pool {pool_id} exhausted (0 left)"));
+                } else {
+                    let reserved = res_state.active_units;
+                    let spendable = (available - reserved - pool_decl.protected_reserve).max(0.0);
+                    let allowed = order.units.is_finite()
+                        && order.units > 0.0
+                        && available - reserved - order.units >= pool_decl.protected_reserve - 1e-9;
+                    let reason = (!allowed).then(|| {
+                        format!(
+                            "refused slot on {pool_id}: requesting {} would cross protected reserve {} (available={available}, reserved={reserved}, spendable={spendable})",
+                            order.units, pool_decl.protected_reserve
+                        )
+                    });
+                    if !allowed {
+                        blocked_reason.get_or_insert_with(|| {
+                            reason.clone().unwrap_or_else(|| {
+                                format!("pool {pool_id} blocked by protected reserve")
+                            })
+                        });
+                    }
+                    plans.push(SlotPlan {
+                        pool: pool_id.clone(),
+                        units: order.units,
+                        holder: order.holder.clone(),
+                        available,
+                        reserved,
+                        protected_reserve: pool_decl.protected_reserve,
+                        spendable,
+                        allowed,
+                        reason,
+                    });
+                }
+            }
+        }
+    }
+
+    // Check active per-offer exhaustion (AFTER unknown capacity check so unknown > exhausted).
+    if !blocked_by_unknown && let Some(ex) = snapshot.offer_exhausted(&offer_key, now_secs) {
+        let reset_s = cai_o::time::format_rfc3339(ex.until_epoch);
+        resets.push((ex.until_epoch, reset_s.clone()));
+        blocked_reason.get_or_insert_with(|| {
+            format!(
+                "offer {offer_key} exhausted ({}) until {reset_s}",
+                ex.reason
+            )
+        });
+    }
+
+    // Check kind-specific meter floors across the offer's observed pools.
+    if !blocked_by_unknown {
+        for floor in &offer.floors {
+            if floor.kind != "*" && floor.kind != order.kind {
+                continue;
+            }
+            let mut min_win: Option<(f64, Option<&str>, &str)> = None;
+            for pool_id in &offer.quota_pools {
+                if let Some(o) = obs_by_pool.get(pool_id.as_str()).copied() {
+                    for w in &o.windows {
+                        if w.meter == Some(floor.meter)
+                            && let Some(left) = w.left
+                            && left.is_finite()
+                            && left >= 0.0
+                        {
+                            match min_win {
+                                None => {
+                                    min_win =
+                                        Some((left, w.resets_at.as_deref(), pool_id.as_str()));
+                                }
+                                Some((prev, _, _)) if left < prev => {
+                                    min_win =
+                                        Some((left, w.resets_at.as_deref(), pool_id.as_str()));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            match min_win {
+                None => {
+                    blocked_by_unknown = true;
+                    blocked_reason = Some(format!(
+                        "offer {offer_key} capacity unknown: missing required {} meter for {} floor",
+                        floor.meter, order.kind
+                    ));
+                    break;
+                }
+                Some((left, resets_at, pool_id)) if left <= floor.min_percent => {
+                    if let Some(r) = resets_at
+                        && let Some(ep) = cai_o::time::parse_rfc3339(r)
+                    {
+                        resets.push((ep, r.to_owned()));
+                    }
+                    blocked_reason.get_or_insert_with(|| {
+                        format!(
+                            "offer {offer_key} blocked by {} floor on {pool_id}: {} meter {left}% is not above {}%",
+                            order.kind, floor.meter, floor.min_percent
+                        )
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    Ok(OfferPoolEval {
+        plans,
+        blocked_reason,
+        blocked_by_unknown,
+        blocked_by_lanes,
+        resets,
+    })
+}
+
+/// Match a single target `(account, model, optional access)` offer under the exact same
+/// fail-closed eligibility, zone, multi-pool, observation-age, and protected-reserve rules as
+/// [`match_order`]. Used by `cai eval` so evaluation follows the same admission path as `cai run`.
+#[allow(clippy::too_many_arguments)]
+pub fn match_target_offer(
+    catalog: &Catalog,
+    account: &str,
+    model: &str,
+    access: Option<&str>,
+    order: &Order,
+    observations: &[PoolObservation],
+    ledger: &Ledger,
+    now_secs: u64,
+) -> Result<MatchPlan> {
+    let tier = order.tier.clone().unwrap_or_else(|| "eval".into());
+    let Some(offer) = catalog.derive_offers().into_iter().find(|o| {
+        o.account == account && o.model == model && access.is_none_or(|a| o.access_id == a)
+    }) else {
+        let reason = if catalog.is_model_disallowed(account, model) {
+            format!("model {model} not allowed by models_allow on account {account}")
+        } else {
+            format!("no derived offer for {account}/{model}")
+        };
+        return Ok(MatchPlan {
+            order: order.clone(),
+            resolved_tier: tier.clone(),
+            eligible_offers: Vec::new(),
+            skipped: vec![SkippedOffer {
+                account: account.to_owned(),
+                model: model.to_owned(),
+                tier,
+                reason: reason.clone(),
+            }],
+            decision: Decision::NoEligible { reason },
+            chosen_offer: None,
+            planned_slot: None,
+            planned_slots: Vec::new(),
+        });
+    };
+
+    if let Some(reason) = static_reject_reason(&offer, order, order.min_context_tokens) {
+        return Ok(MatchPlan {
+            order: order.clone(),
+            resolved_tier: tier.clone(),
+            eligible_offers: Vec::new(),
+            skipped: vec![SkippedOffer {
+                account: offer.account.clone(),
+                model: offer.model.clone(),
+                tier,
+                reason: reason.clone(),
+            }],
+            decision: Decision::NoEligible { reason },
+            chosen_offer: None,
+            planned_slot: None,
+            planned_slots: Vec::new(),
+        });
+    }
+
+    if offer.quota_pools.is_empty() {
+        let reason = "no matching quota pool declared".to_owned();
+        return Ok(MatchPlan {
+            order: order.clone(),
+            resolved_tier: tier.clone(),
+            eligible_offers: Vec::new(),
+            skipped: vec![SkippedOffer {
+                account: offer.account.clone(),
+                model: offer.model.clone(),
+                tier,
+                reason: reason.clone(),
+            }],
+            decision: Decision::NoEligible { reason },
+            chosen_offer: None,
+            planned_slot: None,
+            planned_slots: Vec::new(),
+        });
+    }
+
+    let obs_by_pool: HashMap<&str, &PoolObservation> =
+        observations.iter().map(|o| (o.pool.as_str(), o)).collect();
+    let snapshot = ledger.snapshot_readonly()?;
+    let mut eval = evaluate_offer_pools(catalog, &offer, order, &obs_by_pool, &snapshot, now_secs)?;
+
+    if let Some(reason) = eval.blocked_reason {
+        eval.resets.sort_by_key(|(ep, _)| *ep);
+        let earliest_reset_at = eval.resets.first().map(|(_, s)| s.clone());
+        let decision = if eval.blocked_by_unknown {
+            Decision::NoEligible {
+                reason: reason.clone(),
+            }
+        } else {
+            Decision::Wait {
+                tier: tier.clone(),
+                earliest_reset_at,
+                reason: reason.clone(),
+            }
+        };
+        return Ok(MatchPlan {
+            order: order.clone(),
+            resolved_tier: tier.clone(),
+            eligible_offers: Vec::new(),
+            skipped: vec![SkippedOffer {
+                account: offer.account.clone(),
+                model: offer.model.clone(),
+                tier,
+                reason,
+            }],
+            decision,
+            chosen_offer: None,
+            planned_slot: None,
+            planned_slots: Vec::new(),
+        });
+    }
+
+    let pools: Vec<String> = eval.plans.iter().map(|p| p.pool.clone()).collect();
+    let pool = pools.first().cloned();
+    let planned_slot = eval.plans.first().cloned();
+    Ok(MatchPlan {
+        order: order.clone(),
+        resolved_tier: tier.clone(),
+        eligible_offers: vec![offer.clone()],
+        skipped: Vec::new(),
+        decision: Decision::Take {
+            tier,
+            account: offer.account.clone(),
+            model: offer.model.clone(),
+            pool,
+            pools,
+        },
+        chosen_offer: Some(offer),
+        planned_slot,
+        planned_slots: eval.plans,
+    })
+}
+
+pub fn offer_key_of(offer: &Offer) -> String {
+    format!("{}/{}/{}", offer.account, offer.model, offer.access_id)
+}
+
+fn static_reject_reason(offer: &Offer, order: &Order, min_ctx: Option<u64>) -> Option<String> {
+    // Review-only is declared data (access/account `review_only`), never a hardcoded account:
+    // never for builds, only reviewer orders (--not-maker).
+    if offer.review_only && order.not_maker.is_none() {
+        return Some("offer is review-only (needs a reviewer order with --not-maker)".into());
+    }
+    if order.runnable_only && !offer.runnable {
+        return Some("not runnable on this host".into());
+    }
+    if !offer.zones.contains(&order.zone) {
+        return Some(format!(
+            "zone {} not allowed on account {}",
+            order.zone, offer.account
+        ));
+    }
+    if !order.price_limit.allows(offer) {
+        return Some(format!(
+            "price {} exceeds limit {}",
+            offer.price_label, order.price_limit
+        ));
+    }
+    if order.tools && !offer.tools {
+        return Some("access path does not support tool use".into());
+    }
+    if let Some(min) = min_ctx {
+        match offer.context_tokens {
+            Some(have) if have >= min => {}
+            Some(have) => return Some(format!("context {have} < required {min}")),
+            None => return Some(format!("unknown context size < required {min}")),
+        }
+    }
+    if let Some(not_maker) = &order.not_maker {
+        if offer.routed_maker {
+            return Some("routed/pool maker cannot satisfy --not-maker".into());
+        }
+        if offer.maker.eq_ignore_ascii_case(not_maker)
+            || offer
+                .possible_makers
+                .iter()
+                .any(|pm| pm.eq_ignore_ascii_case(not_maker))
+        {
+            return Some(format!("maker {} excluded by --not-maker", offer.maker));
+        }
+    }
+    if !order.exclude_makers.is_empty() {
+        // Routed/pool offers cannot prove they avoid an excluded maker.
+        if offer.routed_maker {
+            return Some("routed/pool maker cannot satisfy exclude-maker".into());
+        }
+        for ex in &order.exclude_makers {
+            if offer.maker.eq_ignore_ascii_case(ex)
+                || offer
+                    .possible_makers
+                    .iter()
+                    .any(|pm| pm.eq_ignore_ascii_case(ex))
+            {
+                return Some(format!("maker {} excluded", offer.maker));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_NOW: u64 = 1_797_796_800; // 2026-12-20T20:00:00Z
+
+    const SYNTH_GOOGLE_VENDOR: &str = r#"
+title = "Google AI plan (synthetic)"
+[[access]]
+id = "agy-cli"
+lanes = 4
+path = "h"
+tools = true
+output = "text"
+timeout_secs = 1800
+argv = ["agy", "--model", "{model}"]
+brief_via = "stdin"
+[[models]]
+id = "gemini-4-neon-high"
+maker = "google"
+context_tokens = 1000000
+access = ["agy-cli"]
+quota_group = "gemini"
+[[models]]
+id = "gemini-4-hydrogen-low"
+maker = "google"
+context_tokens = 1000000
+access = ["agy-cli"]
+quota_group = "gemini"
+[[models]]
+id = "claude-sonnet-5-5-low"
+maker = "anthropic"
+context_tokens = 200000
+access = ["agy-cli"]
+quota_group = "claude-and-gpt"
+[[models]]
+id = "claude-opus-5-5-high"
+maker = "anthropic"
+context_tokens = 200000
+access = ["agy-cli"]
+quota_group = "claude-and-gpt"
+"#;
+
+    const SYNTH_GOOGLE_PILOT_VENDOR: &str = r#"
+title = "Google pilot (synthetic)"
+[[access]]
+id = "opencode-pilot"
+lanes = 4
+path = "h"
+tools = true
+output = "text"
+timeout_secs = 1800
+argv = ["opencode", "run", "-m", "google-ai-plan/{model}", "{brief_file}"]
+brief_via = "file-arg"
+[[models]]
+id = "gemini-4-neon"
+maker = "google"
+context_tokens = 1000000
+access = ["opencode-pilot"]
+quota_group = "gemini"
+"#;
+
+    const SYNTH_GOOGLE_MAIN_ACCOUNT: &str = r#"
+title = "Google AI plan (synthetic)"
+vendor = "google"
+form = "subscription"
+zones = ["public", "private"]
+enabled_access = ["agy-cli"]
+[[pools]]
+id = "google-main/gemini-models"
+quota_groups = ["gemini"]
+shared_with = ["google-pilot"]
+unit = "percent"
+capacity = 100.0
+lanes = 4
+protected_reserve = 15.0
+[[pools]]
+id = "google-main/claude-and-gpt"
+quota_groups = ["claude-and-gpt"]
+unit = "percent"
+capacity = 100.0
+lanes = 4
+protected_reserve = 10.0
+"#;
+
+    const SYNTH_GOOGLE_PILOT_ACCOUNT: &str = r#"
+title = "Google pilot (synthetic)"
+vendor = "google-pilot"
+form = "subscription"
+zones = ["public", "private"]
+enabled_access = ["opencode-pilot"]
+[[pools]]
+id = "google-pilot/plan"
+quota_groups = ["gemini"]
+unit = "percent"
+capacity = 100.0
+protected_reserve = 15.0
+lanes = 4
+"#;
+
+    fn repo_catalog() -> Catalog {
+        let dir = tempfile::tempdir().unwrap();
+        let v = dir.path().join("v");
+        let a = dir.path().join("a");
+        let p = dir.path().join("p/kinds");
+        std::fs::create_dir_all(&v).unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&p).unwrap();
+
+        std::fs::write(
+            v.join("freellmapi.toml"),
+            r#"
+title = "FreeLLMAPI pool (synthetic)"
+[[access]]
+id = "claude-fla"
+lanes = 1
+path = "h"
+tools = true
+output = "claude-json"
+timeout_secs = 900
+argv = ["claude-fla", "--model", "{model}"]
+brief_via = "stdin"
+[[models]]
+id = "auto"
+maker = "routed"
+possible_makers = ["any"]
+context_tokens = 128000
+access = ["claude-fla"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            v.join("local.toml"),
+            r#"
+title = "Local inference (synthetic)"
+[[access]]
+id = "local-openai"
+path = "r"
+tools = false
+output = "text"
+timeout_secs = 600
+endpoint = "to be declared"
+[[models]]
+id = "local-default"
+maker = "local"
+context_tokens = 32768
+access = ["local-openai"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            v.join("opencode-go.toml"),
+            r#"
+title = "OpenCode Go (synthetic)"
+[[access]]
+id = "claude-go"
+lanes = 4
+path = "h"
+tools = true
+output = "claude-json"
+timeout_secs = 1800
+argv = ["claude-go", "--model", "{model}"]
+brief_via = "stdin"
+[[models]]
+id = "deepseek-v4.1-flash"
+maker = "deepseek"
+context_tokens = 128000
+access = ["claude-go"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            v.join("anthropic.toml"),
+            r#"
+title = "Anthropic (synthetic)"
+[[access]]
+id = "claude-cli"
+path = "h"
+tools = true
+output = "claude-json"
+timeout_secs = 1800
+argv = ["claude", "--model", "{model}"]
+brief_via = "stdin"
+[[access]]
+id = "claude-notebook-ssh"
+lanes = 1
+path = "h"
+tools = true
+output = "claude-json"
+timeout_secs = 1800
+argv = ["ssh", "notebook-host", "claude", "--model", "{model}"]
+brief_via = "stdin"
+[[models]]
+id = "haiku"
+maker = "anthropic"
+context_tokens = 200000
+access = ["claude-cli", "claude-notebook-ssh"]
+quota_group = "claude"
+[[models]]
+id = "sonnet"
+maker = "anthropic"
+context_tokens = 200000
+access = ["claude-cli", "claude-notebook-ssh"]
+quota_group = "claude"
+[[models]]
+id = "opus"
+maker = "anthropic"
+context_tokens = 200000
+access = ["claude-cli", "claude-notebook-ssh"]
+quota_group = "claude"
+"#,
+        )
+        .unwrap();
+        std::fs::write(v.join("google.toml"), SYNTH_GOOGLE_VENDOR).unwrap();
+        std::fs::write(v.join("google-pilot.toml"), SYNTH_GOOGLE_PILOT_VENDOR).unwrap();
+        std::fs::write(
+            v.join("openai.toml"),
+            r#"
+title = "OpenAI Codex (synthetic)"
+[[access]]
+id = "codex-cli"
+path = "h"
+tools = true
+output = "text"
+timeout_secs = 1800
+argv = ["codex", "exec", "-m", "{model}", "-"]
+brief_via = "stdin"
+[[models]]
+id = "gpt-6.3-astra"
+maker = "openai"
+context_tokens = 200000
+access = ["codex-cli"]
+quota_group = "codex"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            a.join("freellmapi-main.toml"),
+            r#"
+title = "FreeLLMAPI fleet pool (synthetic)"
+vendor = "freellmapi"
+form = "free"
+zones = ["public"]
+enabled_access = ["claude-fla"]
+[[pools]]
+id = "freellmapi-main/fleet"
+unit = "percent"
+capacity = 100.0
+protected_reserve = 0.0
+unmetered = true
+lanes = 1
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            a.join("local-main.toml"),
+            r#"
+title = "Local GPU runtime (synthetic)"
+vendor = "local"
+form = "free"
+zones = ["public", "private", "confidential"]
+enabled_access = ["local-openai"]
+[[pools]]
+id = "local-main/gpu"
+unit = "slots"
+capacity = 1.0
+protected_reserve = 0.0
+unmetered = true
+lanes = 1
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            a.join("opencode-go-main.toml"),
+            r#"
+title = "OpenCode Go (synthetic)"
+vendor = "opencode-go"
+form = "subscription"
+zones = ["public"]
+enabled_access = ["claude-go"]
+[[pools]]
+id = "opencode-go-main/plan"
+unit = "percent"
+capacity = 100.0
+lanes = 4
+protected_reserve = 0.0
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            a.join("claude-notebook.toml"),
+            r#"
+title = "Claude notebook (synthetic)"
+vendor = "anthropic"
+form = "subscription"
+zones = ["public", "private"]
+enabled_access = ["claude-notebook-ssh"]
+[[pools]]
+id = "claude-notebook/session"
+unit = "percent"
+capacity = 100.0
+lanes = 1
+protected_reserve = 20.0
+"#,
+        )
+        .unwrap();
+        std::fs::write(a.join("google-pilot.toml"), SYNTH_GOOGLE_PILOT_ACCOUNT).unwrap();
+        std::fs::write(a.join("google-main.toml"), SYNTH_GOOGLE_MAIN_ACCOUNT).unwrap();
+        std::fs::write(
+            a.join("codex-main.toml"),
+            r#"
+title = "Codex main (synthetic)"
+vendor = "openai"
+form = "subscription"
+zones = ["public", "private"]
+enabled_access = ["codex-cli"]
+review_only = true
+[[pools]]
+id = "codex-main/session"
+unit = "percent"
+capacity = 100.0
+lanes = 1
+protected_reserve = 20.0
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            a.join("claude-main.toml"),
+            r#"
+title = "Claude main (synthetic)"
+vendor = "anthropic"
+form = "subscription"
+zones = ["public", "private"]
+enabled_access = ["claude-cli"]
+[[pools]]
+id = "claude-main/session"
+unit = "percent"
+capacity = 100.0
+lanes = 1
+protected_reserve = 25.0
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.path().join("p/order.toml"),
+            r#"
+account_order = [
+    "freellmapi-main",
+    "local-main",
+    "opencode-go-main",
+    "claude-notebook",
+    "google-pilot",
+    "google-main",
+    "codex-main",
+    "claude-main",
+]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("planning.toml"),
+            r#"
+kind = "planning"
+default_tier = "standard"
+[[tiers]]
+id = "standard"
+[tiers.settings]
+tools = false
+timeout_secs = 1800
+[[tiers.candidates]]
+account = "freellmapi-main"
+model = "auto"
+[[tiers.candidates]]
+account = "local-main"
+model = "local-default"
+[[tiers.candidates]]
+account = "opencode-go-main"
+model = "deepseek-v4.1-flash"
+[[tiers.candidates]]
+account = "claude-notebook"
+model = "opus"
+[[tiers.candidates]]
+account = "google-main"
+model = "gemini-4-neon-high"
+[[tiers.candidates]]
+account = "google-main"
+model = "claude-opus-5-5-high"
+[[tiers.candidates]]
+account = "claude-main"
+model = "opus"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("code-review.toml"),
+            r#"
+kind = "code-review"
+default_tier = "standard"
+[[tiers]]
+id = "standard"
+[tiers.settings]
+tools = true
+timeout_secs = 1800
+[[tiers.candidates]]
+account = "freellmapi-main"
+model = "auto"
+[[tiers.candidates]]
+account = "opencode-go-main"
+model = "deepseek-v4.1-flash"
+[[tiers.candidates]]
+account = "claude-notebook"
+model = "sonnet"
+[[tiers.candidates]]
+account = "google-pilot"
+model = "gemini-4-neon"
+[[tiers.candidates]]
+account = "google-main"
+model = "gemini-4-neon-high"
+[[tiers.candidates]]
+account = "claude-main"
+model = "sonnet"
+[[tiers]]
+id = "deep"
+[tiers.settings]
+tools = true
+timeout_secs = 1800
+[[tiers.candidates]]
+account = "google-main"
+model = "gemini-4-neon-high"
+[[tiers.candidates]]
+account = "google-main"
+model = "claude-opus-5-5-high"
+[[tiers.candidates]]
+account = "codex-main"
+model = "gpt-6.3-astra"
+[[tiers.candidates]]
+account = "claude-main"
+model = "opus"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("agentic-coding.toml"),
+            r#"
+kind = "agentic-coding"
+default_tier = "fast"
+[[tiers]]
+id = "fast"
+[tiers.settings]
+tools = true
+timeout_secs = 900
+[[tiers.candidates]]
+account = "freellmapi-main"
+model = "auto"
+[[tiers.candidates]]
+account = "local-main"
+model = "local-default"
+[[tiers.candidates]]
+account = "opencode-go-main"
+model = "deepseek-v4.1-flash"
+[[tiers.candidates]]
+account = "claude-notebook"
+model = "haiku"
+[[tiers.candidates]]
+account = "google-main"
+model = "gemini-4-hydrogen-low"
+[[tiers.candidates]]
+account = "claude-main"
+model = "haiku"
+[[tiers]]
+id = "standard"
+[tiers.settings]
+tools = true
+timeout_secs = 1800
+[[tiers.candidates]]
+account = "google-main"
+model = "claude-sonnet-5-5-low"
+[[tiers.candidates]]
+account = "claude-main"
+model = "sonnet"
+"#,
+        )
+        .unwrap();
+
+        Catalog::load(&v, &a, &dir.path().join("p")).unwrap()
+    }
+
+    fn base_order(kind: &str) -> Order {
+        Order {
+            kind: kind.into(),
+            tier: None,
+            order_type: OrderType::NowAnyTier,
+            deadline: None,
+            zone: Zone::Public,
+            price_limit: PriceLimit::Any,
+            tools: false,
+            min_context_tokens: None,
+            exclude_makers: vec![],
+            not_maker: None,
+            runnable_only: true,
+            units: 1.0,
+            holder: "test".into(),
+        }
+    }
+
+    fn fresh_obs(pool: &str, left: f64, resets_at: Option<&str>) -> PoolObservation {
+        PoolObservation {
+            account: pool.split('/').next().unwrap_or("acc").into(),
+            vendor: "v".into(),
+            pool: pool.into(),
+            unit: "percent".into(),
+            capacity: 100.0,
+            protected_reserve: 0.0,
+            left: Some(left),
+            resets_at: resets_at.map(str::to_owned),
+            observed_at: cai_o::time::format_rfc3339(TEST_NOW),
+            age_secs: 0,
+            source: "mock".into(),
+            status: ObservationStatus::Ok,
+            windows: vec![],
+            error: None,
+        }
+    }
+
+    fn all_repo_fresh_obs() -> Vec<PoolObservation> {
+        vec![
+            fresh_obs("opencode-go-main/plan", 80.0, None),
+            fresh_obs("google-main/gemini-models", 90.0, None),
+            fresh_obs("google-main/claude-and-gpt", 90.0, None),
+            fresh_obs("codex-main/session", 80.0, None),
+            fresh_obs("claude-main/session", 80.0, None),
+        ]
+    }
+
+    #[test]
+    fn repo_data_loads_and_fixes_design_order_and_local() {
+        let cat = repo_catalog();
+        let planning = cat
+            .offers_for_profile(Some("planning"), Some("standard"))
+            .unwrap();
+        assert_eq!(planning[0].account, "freellmapi-main");
+        assert!(planning.iter().any(|o| o.account == "opencode-go-main"));
+        assert!(planning.iter().any(|o| o.account == "local-main"));
+
+        let anthropic_accounts: Vec<_> = cat
+            .accounts
+            .values()
+            .filter(|a| a.vendor == "anthropic")
+            .map(|a| a.name.as_str())
+            .collect();
+        assert!(anthropic_accounts.len() >= 2, "{anthropic_accounts:?}");
+    }
+
+    #[test]
+    fn exclude_maker_rejects_routed_pools() {
+        let cat = repo_catalog();
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path().to_path_buf());
+        let mut o = base_order("code-review");
+        o.exclude_makers = vec!["anthropic".into()];
+        let plan = match_order(&cat, &o, &all_repo_fresh_obs(), &ledger, TEST_NOW).unwrap();
+        assert!(!plan.eligible_offers.iter().any(|of| of.routed_maker));
+        assert_eq!(
+            plan.chosen_offer.as_ref().unwrap().account,
+            "opencode-go-main"
+        );
+    }
+
+    #[test]
+    fn price_zone_and_context_constraints_filter_offers() {
+        let cat = repo_catalog();
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path().to_path_buf());
+        let obs = all_repo_fresh_obs();
+
+        let mut free_o = base_order("agentic-coding");
+        free_o.price_limit = PriceLimit::FreeOnly;
+        // Free pools are declared unmetered=true, so they match even with empty observations.
+        let free_plan = match_order(&cat, &free_o, &[], &ledger, TEST_NOW).unwrap();
+        assert!(!free_plan.eligible_offers.is_empty());
+        assert!(
+            free_plan
+                .eligible_offers
+                .iter()
+                .all(|of| of.form == BillingForm::Free)
+        );
+
+        let mut priv_o = base_order("agentic-coding");
+        priv_o.zone = Zone::Private;
+        let priv_plan = match_order(&cat, &priv_o, &obs, &ledger, TEST_NOW).unwrap();
+        assert_eq!(
+            priv_plan.chosen_offer.as_ref().unwrap().account,
+            "google-main"
+        );
+
+        let mut ctx_o = base_order("agentic-coding");
+        ctx_o.min_context_tokens = Some(500_000);
+        let ctx_plan = match_order(&cat, &ctx_o, &obs, &ledger, TEST_NOW).unwrap();
+        assert_eq!(
+            ctx_plan.chosen_offer.as_ref().unwrap().account,
+            "google-main"
+        );
+    }
+
+    #[test]
+    fn failed_or_stale_observation_fails_closed_except_unmetered() {
+        // Finding 4 regression: stale (> max_age) or failed observations mean capacity UNKNOWN
+        // and match NO offer except unmetered pools.
+        let cat = repo_catalog();
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path().to_path_buf());
+
+        let mut failed = fresh_obs("google-main/gemini-models", 0.0, None);
+        failed.status = ObservationStatus::Error;
+        failed.left = None;
+
+        let mut stale = fresh_obs("claude-main/session", 90.0, None);
+        stale.observed_at = cai_o::time::format_rfc3339(TEST_NOW - 1200); // 20 min > 15 min default
+        stale.age_secs = 1200;
+
+        let mut priv_o = base_order("agentic-coding");
+        priv_o.zone = Zone::Private;
+        let plan = match_order(&cat, &priv_o, &[failed, stale], &ledger, TEST_NOW).unwrap();
+        assert!(
+            plan.chosen_offer.is_none(),
+            "expected no chosen offer when metered pools are failed/stale, got {:?}",
+            plan.chosen_offer
+        );
+        assert!(plan.eligible_offers.is_empty());
+        assert!(
+            matches!(plan.decision, Decision::NoEligible { ref reason } if reason.contains("unknown capacity"))
+        );
+        assert!(
+            plan.skipped
+                .iter()
+                .any(|s| s.reason.contains("capacity unknown"))
+        );
+
+        // Public order still matches unmetered free pools even when metered pools fail/are missing!
+        let pub_o = base_order("agentic-coding");
+        let pub_plan = match_order(&cat, &pub_o, &[], &ledger, TEST_NOW).unwrap();
+        assert_eq!(
+            pub_plan.chosen_offer.as_ref().unwrap().account,
+            "freellmapi-main"
+        );
+    }
+
+    #[test]
+    fn order_types_handle_wait_and_deadline_upgrade() {
+        let cat = repo_catalog();
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path().to_path_buf());
+        let obs = vec![
+            fresh_obs(
+                "google-main/gemini-models",
+                0.0,
+                Some("2026-12-20T22:00:00Z"),
+            ),
+            fresh_obs(
+                "google-main/claude-and-gpt",
+                80.0,
+                Some("2026-12-27T00:00:00Z"),
+            ),
+            fresh_obs("claude-main/session", 80.0, Some("2026-12-20T23:00:00Z")),
+        ];
+        let mut wait_o = base_order("agentic-coding");
+        wait_o.zone = Zone::Private;
+        wait_o.order_type = OrderType::ThisTierWait;
+        wait_o.tier = Some("fast".into());
+        let wplan = match_order(&cat, &wait_o, &obs, &ledger, TEST_NOW).unwrap();
+        // Fast tier still has claude-main/haiku available when gemini-models is 0.
+        assert!(matches!(wplan.decision, Decision::Take { .. }));
+
+        // Exhaust claude-main as well so fast tier has zero available slots.
+        let obs2 = vec![
+            fresh_obs(
+                "google-main/gemini-models",
+                0.0,
+                Some("2026-12-20T22:00:00Z"),
+            ),
+            fresh_obs(
+                "google-main/claude-and-gpt",
+                80.0,
+                Some("2026-12-27T00:00:00Z"),
+            ),
+            fresh_obs(
+                "claude-main/session",
+                10.0, // below protected_reserve=25
+                Some("2026-12-20T23:00:00Z"),
+            ),
+        ];
+        let wplan2 = match_order(&cat, &wait_o, &obs2, &ledger, TEST_NOW).unwrap();
+        assert!(
+            matches!(wplan2.decision, Decision::Wait { .. }),
+            "{:?}",
+            wplan2.decision
+        );
+
+        // Deadline after reset -> wait.
+        let mut d_wait = wait_o.clone();
+        d_wait.order_type = OrderType::DeadlineThenUpgrade;
+        d_wait.deadline = Some("2026-12-20T23:30:00Z".into());
+        let dw_plan = match_order(&cat, &d_wait, &obs2, &ledger, TEST_NOW).unwrap();
+        assert!(
+            matches!(dw_plan.decision, Decision::Wait { .. }),
+            "{:?}",
+            dw_plan.decision
+        );
+
+        // Deadline before reset -> upgrade to standard tier (google-main/claude-sonnet-5-5-low).
+        let mut d_up = d_wait;
+        d_up.deadline = Some("2026-12-20T21:00:00Z".into());
+        let du_plan = match_order(&cat, &d_up, &obs2, &ledger, TEST_NOW).unwrap();
+        assert!(
+            matches!(du_plan.decision, Decision::Upgrade { ref to_tier, .. } if to_tier == "standard"),
+            "{:?}",
+            du_plan.decision
+        );
+    }
+
+    #[test]
+    fn shared_pools_multi_pool_checks_and_unmatched_quota_group_fail_closed() {
+        // Finding 8 regression:
+        // 1. `shared_with` attaches shared pools to other accounts.
+        // 2. Multi-pool offers check ALL pools, not only the first.
+        // 3. Unmatched `quota_group` results in empty pools and NEVER matches.
+        let dir = tempfile::tempdir().unwrap();
+        let v = dir.path().join("v");
+        let a = dir.path().join("a");
+        let p = dir.path().join("p/kinds");
+        std::fs::create_dir_all(&v).unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&p).unwrap();
+
+        std::fs::write(
+            v.join("v.toml"),
+            r#"
+title = "V"
+[[access]]
+id = "a1"
+path = "h"
+argv = ["true", "{model}"]
+[[models]]
+id = "m-multi"
+maker = "mk"
+access = ["a1"]
+quota_group = "g1"
+[[models]]
+id = "m-unmatched"
+maker = "mk"
+access = ["a1"]
+quota_group = "missing-group"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            a.join("owner.toml"),
+            r#"
+title = "Owner"
+vendor = "v"
+form = "subscription"
+zones = ["public"]
+enabled_access = ["a1"]
+[[pools]]
+id = "shared/global"
+unit = "percent"
+capacity = 100.0
+protected_reserve = 20.0
+shared_with = ["member"]
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            a.join("member.toml"),
+            r#"
+title = "Member"
+vendor = "v"
+form = "subscription"
+zones = ["public"]
+enabled_access = ["a1"]
+[[pools]]
+id = "member/local-g1"
+quota_groups = ["g1"]
+unit = "percent"
+capacity = 100.0
+protected_reserve = 10.0
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.path().join("p/order.toml"),
+            "account_order = [\"owner\", \"member\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("rote.toml"),
+            r#"
+kind = "rote"
+default_tier = "fast"
+[[tiers]]
+id = "fast"
+[tiers.settings]
+[[tiers.candidates]]
+account = "member"
+model = "m-multi"
+[[tiers]]
+id = "unmatched"
+[tiers.settings]
+[[tiers.candidates]]
+account = "member"
+model = "m-unmatched"
+"#,
+        )
+        .unwrap();
+
+        let cat = Catalog::load(&v, &a, &dir.path().join("p")).unwrap();
+        let fast_offers = cat.offers_for_profile(Some("rote"), Some("fast")).unwrap();
+        assert_eq!(
+            fast_offers[0].quota_pools,
+            vec!["member/local-g1".to_string(), "shared/global".to_string()]
+        );
+
+        let ledger = Ledger::new(dir.path().join("state"));
+        let mut ord = base_order("rote");
+        ord.tier = Some("fast".into());
+        ord.order_type = OrderType::ThisTierWait;
+
+        // First pool ok (90%), second (shared) pool exhausted (0%) -> MUST block!
+        let obs_blocked = vec![
+            fresh_obs("member/local-g1", 90.0, None),
+            fresh_obs("shared/global", 0.0, Some("2026-12-20T22:00:00Z")),
+        ];
+        let plan_blocked = match_order(&cat, &ord, &obs_blocked, &ledger, TEST_NOW).unwrap();
+        assert!(plan_blocked.chosen_offer.is_none());
+        assert!(matches!(plan_blocked.decision, Decision::Wait { .. }));
+
+        // Both pools healthy -> matches and plans BOTH slots!
+        let obs_ok = vec![
+            fresh_obs("member/local-g1", 90.0, None),
+            fresh_obs("shared/global", 80.0, None),
+        ];
+        let plan_ok = match_order(&cat, &ord, &obs_ok, &ledger, TEST_NOW).unwrap();
+        assert_eq!(plan_ok.planned_slots.len(), 2);
+        assert_eq!(plan_ok.planned_slots[0].pool, "member/local-g1");
+        assert_eq!(plan_ok.planned_slots[1].pool, "shared/global");
+
+        // Unmatched quota_group -> empty pools on `owner` without catch-all? Note `shared/global`
+        // has empty quota_groups so it matches `m-unmatched`; test an account with NO catch-all.
+        std::fs::write(
+            a.join("owner.toml"),
+            r#"
+title = "Owner"
+vendor = "v"
+form = "subscription"
+zones = ["public"]
+enabled_access = ["a1"]
+[[pools]]
+id = "shared/global"
+quota_groups = ["g1"]
+unit = "percent"
+capacity = 100.0
+protected_reserve = 20.0
+shared_with = ["member"]
+"#,
+        )
+        .unwrap();
+        let cat2 = Catalog::load(&v, &a, &dir.path().join("p")).unwrap();
+        let mut ord_unmatched = base_order("rote");
+        ord_unmatched.tier = Some("unmatched".into());
+        ord_unmatched.order_type = OrderType::ThisTierWait;
+        let plan_unmatched =
+            match_order(&cat2, &ord_unmatched, &obs_ok, &ledger, TEST_NOW).unwrap();
+        assert!(plan_unmatched.chosen_offer.is_none());
+        assert!(
+            plan_unmatched
+                .skipped
+                .iter()
+                .any(|s| s.reason.contains("no matching quota pool"))
+        );
+    }
+
+    #[test]
+    fn profile_derivation_enforces_models_allow_and_tier_only_filter_works() {
+        // Finding 9 regression:
+        // 1. Account `models_allow` must filter profile-derived offers and matching.
+        // 2. `offers_for_profile(None, Some(tier))` must filter by tier and error on unknown tier.
+        let dir = tempfile::tempdir().unwrap();
+        let v = dir.path().join("v");
+        let a = dir.path().join("a");
+        let p = dir.path().join("p/kinds");
+        std::fs::create_dir_all(&v).unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&p).unwrap();
+
+        std::fs::write(
+            v.join("v.toml"),
+            r#"
+title = "V"
+[[access]]
+id = "a1"
+path = "h"
+argv = ["true", "{model}"]
+[[models]]
+id = "allowed-m"
+maker = "mk"
+access = ["a1"]
+[[models]]
+id = "blocked-m"
+maker = "mk"
+access = ["a1"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            a.join("acc.toml"),
+            r#"
+title = "Acc"
+vendor = "v"
+form = "free"
+zones = ["public"]
+enabled_access = ["a1"]
+models_allow = ["allowed-m"]
+[[pools]]
+id = "acc/pool"
+unmetered = true
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("p/order.toml"),
+            "account_order = [\"acc\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("rote.toml"),
+            r#"
+kind = "rote"
+default_tier = "fast"
+[[tiers]]
+id = "fast"
+[tiers.settings]
+[[tiers.candidates]]
+account = "acc"
+model = "blocked-m"
+[[tiers.candidates]]
+account = "acc"
+model = "allowed-m"
+[[tiers]]
+id = "deep"
+[tiers.settings]
+[[tiers.candidates]]
+account = "acc"
+model = "allowed-m"
+"#,
+        )
+        .unwrap();
+
+        let cat = Catalog::load(&v, &a, &dir.path().join("p")).unwrap();
+        let fast = cat.offers_for_profile(Some("rote"), Some("fast")).unwrap();
+        assert_eq!(fast.len(), 1);
+        assert_eq!(fast[0].model, "allowed-m");
+
+        // Matching must skip `blocked-m` and select `allowed-m`.
+        let ledger = Ledger::new(dir.path().join("state"));
+        let plan = match_order(&cat, &base_order("rote"), &[], &ledger, TEST_NOW).unwrap();
+        assert_eq!(plan.chosen_offer.as_ref().unwrap().model, "allowed-m");
+        assert!(
+            plan.skipped
+                .iter()
+                .any(|s| s.model == "blocked-m" && s.reason.contains("models_allow"))
+        );
+
+        // `offers_for_profile(None, Some("deep"))` must return only tier "deep" offers.
+        let deep_only = cat.offers_for_profile(None, Some("deep")).unwrap();
+        assert_eq!(deep_only.len(), 1);
+        assert_eq!(deep_only[0].tier.as_deref(), Some("deep"));
+
+        // Unknown tier without kind must error (not silently ignore `--tier`).
+        assert!(cat.offers_for_profile(None, Some("nonexistent")).is_err());
+    }
+
+    #[test]
+    fn not_maker_rejects_same_maker_and_routed() {
+        let cat = repo_catalog();
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path().to_path_buf());
+        let mut o = base_order("code-review");
+        o.not_maker = Some("anthropic".into());
+        let plan = match_order(&cat, &o, &all_repo_fresh_obs(), &ledger, TEST_NOW).unwrap();
+        assert!(
+            !plan.eligible_offers.iter().any(|of| of.routed_maker),
+            "{plan:?}"
+        );
+        assert!(
+            !plan
+                .eligible_offers
+                .iter()
+                .any(|of| of.maker.eq_ignore_ascii_case("anthropic")),
+            "{plan:?}"
+        );
+        // Astra must never appear for a build order (no --not-maker).
+        let mut b = base_order("agentic-coding");
+        let bplan = match_order(&cat, &b, &all_repo_fresh_obs(), &ledger, TEST_NOW).unwrap();
+        assert!(
+            !bplan
+                .eligible_offers
+                .iter()
+                .any(|of| of.account == "codex-main")
+        );
+        // Reviewer order on the kind that declares Astra, excluding a different maker so
+        // Astra's maker (openai) passes: becomes eligible (data-driven review_only).
+        b.kind = "code-review".into();
+        b.not_maker = Some("google".into());
+        let breviewer = match_order(&cat, &b, &all_repo_fresh_obs(), &ledger, TEST_NOW).unwrap();
+        assert!(
+            breviewer
+                .eligible_offers
+                .iter()
+                .any(|of| of.account == "codex-main"),
+            "codex-main must be eligible for a reviewer order: {breviewer:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_brief_placeholder_in_argv() {
+        let err = crate::data::validate_argv_template(
+            &["tool".into(), "-p".into(), "{brief}".into()],
+            crate::data::BriefVia::Stdin,
+            "test",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("forbidden placeholder"), "{err}");
+    }
+
+    #[test]
+    fn defect3_match_order_is_readonly_and_fails_closed_on_dead_holder_with_lanes() {
+        // Review-2 Defect 3: `match_order` must be strictly read-only (never reap dead
+        // reservations or mutate observe-cache.json / slots.json) and must fail closed
+        // (`NoEligible`) when a metered pool has an unsettled dead-holder reservation,
+        // even when the offer declares `lanes > 0`.
+        let cat = repo_catalog();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let ledger = Ledger::new(state.clone());
+
+        // Write a dead holder reservation directly into slots.json on metered pool
+        // `google-main/gemini-models` (used by `google-main`, which has `lanes = 4`).
+        let dead_slots = serde_json::json!({
+            "next_seq": 1,
+            "reservations": [{
+                "id": "res-dead-1",
+                "pool": "google-main/gemini-models",
+                "units": 1.0,
+                "holder": "dead-worker",
+                "pid": 99999999,
+                "proc_start_time": 1,
+                "acquired_at": TEST_NOW - 10,
+                "offer_key": "google-main/gemini-4-hydrogen-low/agy-cli",
+                "lane_index": 0,
+                "order_id": "o-dead",
+                "attempt": 1
+            }]
+        });
+        let slots_path = state.join("slots.json");
+        let slots_before = serde_json::to_string_pretty(&dead_slots).unwrap();
+        std::fs::write(&slots_path, &slots_before).unwrap();
+
+        let mut o = base_order("agentic-coding");
+        o.zone = Zone::Private;
+        o.tier = Some("fast".into());
+        o.order_type = OrderType::ThisTierWait;
+        let obs = vec![fresh_obs("google-main/gemini-models", 90.0, None)];
+        let plan = match_order(&cat, &o, &obs, &ledger, TEST_NOW).unwrap();
+
+        assert!(
+            plan.chosen_offer.is_none(),
+            "dead holder on metered pool must fail closed, got {:?}",
+            plan.chosen_offer
+        );
+        assert!(
+            matches!(plan.decision, Decision::NoEligible { .. }),
+            "expected NoEligible on unsettled dead holder, got {:?}",
+            plan.decision
+        );
+        assert!(
+            plan.skipped
+                .iter()
+                .any(|s| s.reason.contains("unsettled reservation of dead holder")),
+            "expected dead-holder skip reason, got {:?}",
+            plan.skipped
+        );
+        // Strict read-only check: slots.json untouched and observe-cache.json not created.
+        assert_eq!(
+            std::fs::read_to_string(&slots_path).unwrap(),
+            slots_before,
+            "read-only match_order mutated slots.json!"
+        );
+        assert!(
+            !state.join("observe-cache.json").exists(),
+            "read-only match_order created/mutated observe-cache.json!"
+        );
+    }
+
+    #[test]
+    fn defect3_multi_pool_unknown_capacity_beats_busy_lanes_fail_closed() {
+        // Review-2 Defect 3: on a multi-pool offer (`google-pilot`: `google-pilot/plan`
+        // unmetered + `google-main/gemini-models` metered), if pool 2 is UNKNOWN while
+        // all 4 lanes of the offer are busy, `ThisTierWait` MUST fail closed (`NoEligible`)
+        // instead of returning `Decision::Wait`.
+        let dir = tempfile::tempdir().unwrap();
+        let v = dir.path().join("v");
+        let a = dir.path().join("a");
+        let p = dir.path().join("p/kinds");
+        std::fs::create_dir_all(&v).unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&p).unwrap();
+
+        std::fs::write(v.join("google.toml"), SYNTH_GOOGLE_VENDOR).unwrap();
+        std::fs::write(v.join("google-pilot.toml"), SYNTH_GOOGLE_PILOT_VENDOR).unwrap();
+        std::fs::write(a.join("google-main.toml"), SYNTH_GOOGLE_MAIN_ACCOUNT).unwrap();
+        std::fs::write(a.join("google-pilot.toml"), SYNTH_GOOGLE_PILOT_ACCOUNT).unwrap();
+        std::fs::write(
+            dir.path().join("p/order.toml"),
+            "account_order = [\"google-pilot\", \"google-main\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("pilot.toml"),
+            r#"
+kind = "pilot"
+default_tier = "fast"
+[[tiers]]
+id = "fast"
+[tiers.settings]
+tools = true
+[[tiers.candidates]]
+account = "google-pilot"
+model = "gemini-4-neon"
+"#,
+        )
+        .unwrap();
+
+        let cat = Catalog::load(&v, &a, &dir.path().join("p")).unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let ledger = Ledger::new(state.clone());
+
+        // Seed 4 live reservations holding all 4 lanes of google-pilot/gemini-4-neon/opencode-pilot
+        // (using current live process identity with distinct order_ids).
+        let proc = cai_s::HolderProcess::current().unwrap();
+        let reservations: Vec<serde_json::Value> = (1..=4)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("res-live-{i}"),
+                    "pool": "google-pilot/plan",
+                    "units": 1.0,
+                    "holder": format!("h-{i}"),
+                    "pid": proc.pid,
+                    "proc_start_time": proc.start_time,
+                    "acquired_at": TEST_NOW,
+                    "offer_key": "google-pilot/gemini-4-neon/opencode-pilot",
+                    "lane_index": i - 1,
+                    "order_id": format!("o-live-{i}"),
+                    "attempt": 1
+                })
+            })
+            .collect();
+        std::fs::write(
+            state.join("slots.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "next_seq": 5,
+                "reservations": reservations
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Pool 1 (`google-pilot/plan`) is KNOWN, pool 2 (`google-main/gemini-models`) is UNKNOWN,
+        // and all 4 lanes of the offer are busy.
+        let mut o = base_order("pilot");
+        o.order_type = OrderType::ThisTierWait;
+        let obs = vec![fresh_obs("google-pilot/plan", 90.0, None)];
+        let plan = match_order(&cat, &o, &obs, &ledger, TEST_NOW).unwrap();
+        assert!(
+            matches!(plan.decision, Decision::NoEligible { .. }),
+            "unknown capacity on pool 2 must fail closed as NoEligible, not Wait: {:?}",
+            plan.decision
+        );
+    }
+
+    #[test]
+    fn busy_offer_semantics_wait_now_and_upgrade_agree_with_ledger() {
+        // Ruling 2: when the requested tier's offer is busy (lanes full):
+        // - `ThisTierWait` (`wait`) returns `Decision::Wait` (with earliest_reset_at = None)
+        // - `NowAnyTier` (`now`) skips the busy offer to the next offer/tier
+        // - `DeadlineThenUpgrade` (`upgrade`) steps up at once to a higher tier
+        let dir = tempfile::tempdir().unwrap();
+        let v = dir.path().join("v");
+        let a = dir.path().join("a");
+        let p = dir.path().join("p/kinds");
+        std::fs::create_dir_all(&v).unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&p).unwrap();
+
+        std::fs::write(
+            v.join("vend.toml"),
+            r#"
+title = "V"
+[[access]]
+id = "a1"
+path = "h"
+lanes = 1
+argv = ["true", "{model}"]
+[[models]]
+id = "m-fast"
+maker = "mk1"
+access = ["a1"]
+[[models]]
+id = "m-std"
+maker = "mk2"
+access = ["a1"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            a.join("acc1.toml"),
+            r#"
+title = "A1"
+vendor = "vend"
+form = "free"
+zones = ["public"]
+enabled_access = ["a1"]
+[[pools]]
+id = "acc1/pool"
+unmetered = true
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("p/order.toml"),
+            "account_order = [\"acc1\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("rote.toml"),
+            r#"
+kind = "rote"
+default_tier = "fast"
+[[tiers]]
+id = "fast"
+[tiers.settings]
+[[tiers.candidates]]
+account = "acc1"
+model = "m-fast"
+[[tiers]]
+id = "standard"
+[tiers.settings]
+[[tiers.candidates]]
+account = "acc1"
+model = "m-std"
+"#,
+        )
+        .unwrap();
+
+        let cat = Catalog::load(&v, &a, &dir.path().join("p")).unwrap();
+        let ledger = Ledger::new(dir.path().join("state"));
+        let proc = cai_s::HolderProcess::current().unwrap();
+        let res = ledger
+            .take(&cai_s::TakeRequest {
+                pool: "acc1/pool".into(),
+                units: 1.0,
+                holder: "cai-run:a1".into(),
+                capacity: 100.0,
+                protected_reserve: 0.0,
+                max_age_secs: 900,
+                unmetered: true,
+                process: proc,
+                offer_key: "acc1/m-fast/a1".into(),
+                lanes: 1,
+                order_id: "o-busy".into(),
+                attempt: 1,
+                floors: Vec::new(),
+            })
+            .unwrap();
+        assert!(matches!(res, cai_s::TakeOutcome::Granted(_)));
+
+        // wait -> Decision::Wait (no reset cap)
+        let mut o_wait = base_order("rote");
+        o_wait.tier = Some("fast".into());
+        o_wait.order_type = OrderType::ThisTierWait;
+        let p_wait = match_order(&cat, &o_wait, &[], &ledger, TEST_NOW).unwrap();
+        assert!(
+            matches!(
+                p_wait.decision,
+                Decision::Wait {
+                    earliest_reset_at: None,
+                    ..
+                }
+            ),
+            "wait order must wait on busy lane: {:?}",
+            p_wait.decision
+        );
+
+        // now -> skips busy offer and takes next available tier
+        let mut o_now = base_order("rote");
+        o_now.tier = Some("fast".into());
+        o_now.order_type = OrderType::NowAnyTier;
+        let p_now = match_order(&cat, &o_now, &[], &ledger, TEST_NOW).unwrap();
+        assert!(
+            matches!(
+                p_now.decision,
+                Decision::Upgrade {
+                    ref to_tier,
+                    ref model,
+                    ..
+                } if to_tier == "standard" && model == "m-std"
+            ),
+            "now order must skip busy offer: {:?}",
+            p_now.decision
+        );
+
+        // upgrade -> steps up at once to standard
+        let mut o_upg = base_order("rote");
+        o_upg.tier = Some("fast".into());
+        o_upg.order_type = OrderType::DeadlineThenUpgrade;
+        let p_upg = match_order(&cat, &o_upg, &[], &ledger, TEST_NOW).unwrap();
+        assert!(
+            matches!(
+                p_upg.decision,
+                Decision::Upgrade {
+                    ref to_tier,
+                    ref model,
+                    ..
+                } if to_tier == "standard" && model == "m-std"
+            ),
+            "upgrade order must step up at once when tier is busy: {:?}",
+            p_upg.decision
+        );
+    }
+}
