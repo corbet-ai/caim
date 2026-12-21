@@ -13,7 +13,7 @@ Matching for `cai` (letter `m` of `corbet-ai`).
 
 ## Dependencies
 
-`cai-s` comes from `corbet-ai/cais` and `cai-o` currently comes from `corbet-ai/cai` (pending `caio`).
+`cai-s` comes from `corbet-ai/cais` and `cai-o` from `corbet-ai/caio`, both rev-pinned git dependencies.
 
 ## Binary
 
