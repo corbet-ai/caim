@@ -1,0 +1,300 @@
+//! End-to-end tests for the read-only `caim` CLI binary against the shared
+//! catalogue fixture in `tests/common/`.
+
+mod common;
+
+use std::process::{Command, Output};
+
+use common::{ACCESS, ACCOUNT, KIND, MODEL, NOW, POOL, VENDOR, dirs, write_catalogue};
+
+fn run_caim(
+    v: &std::path::Path,
+    a: &std::path::Path,
+    p: &std::path::Path,
+    args: &[&str],
+) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_caim"))
+        .arg("--vendors")
+        .arg(v)
+        .arg("--accounts")
+        .arg(a)
+        .arg("--profiles")
+        .arg(p)
+        .args(args)
+        .output()
+        .expect("run caim binary")
+}
+
+#[test]
+fn check_reports_fixture_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    write_catalogue(dir.path(), true, KIND);
+    let (v, a, p) = dirs(dir.path());
+
+    let out = run_caim(&v, &a, &p, &["check"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("vendors: 1"), "{stdout}");
+    assert!(stdout.contains("accounts: 1"), "{stdout}");
+    assert!(stdout.contains("kinds: 1"), "{stdout}");
+    assert!(stdout.contains("offers: 1"), "{stdout}");
+
+    let out_json = run_caim(&v, &a, &p, &["--json", "check"]);
+    assert_eq!(
+        out_json.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let val: serde_json::Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(val["vendors"], 1);
+    assert_eq!(val["accounts"], 1);
+    assert_eq!(val["kinds"], 1);
+    assert_eq!(val["offers"], 1);
+}
+
+#[test]
+fn offers_lists_fixture_offer() {
+    let dir = tempfile::tempdir().unwrap();
+    write_catalogue(dir.path(), true, KIND);
+    let (v, a, p) = dirs(dir.path());
+
+    let out = run_caim(&v, &a, &p, &["offers"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{stdout}");
+    assert_eq!(
+        lines[0],
+        format!("{ACCOUNT} {MODEL} {ACCESS} pools=[{POOL}]")
+    );
+
+    let out_json = run_caim(&v, &a, &p, &["--json", "offers"]);
+    assert_eq!(
+        out_json.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let offers: Vec<serde_json::Value> = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(offers.len(), 1, "{offers:?}");
+    assert_eq!(offers[0]["account"], ACCOUNT);
+    assert_eq!(offers[0]["model"], MODEL);
+    assert_eq!(offers[0]["access_id"], ACCESS);
+    assert_eq!(offers[0]["vendor"], VENDOR);
+    assert_eq!(offers[0]["quota_pools"], serde_json::json!([POOL]));
+
+    let filtered = run_caim(
+        &v,
+        &a,
+        &p,
+        &["--json", "offers", "--kind", KIND, "--tier", "standard"],
+    );
+    assert_eq!(
+        filtered.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&filtered.stderr)
+    );
+    let filtered_offers: Vec<serde_json::Value> = serde_json::from_slice(&filtered.stdout).unwrap();
+    assert_eq!(filtered_offers.len(), 1, "{filtered_offers:?}");
+}
+
+#[test]
+fn match_unmetered_takes_and_keeps_state_dir_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    write_catalogue(dir.path(), true, KIND);
+    let (v, a, p) = dirs(dir.path());
+    let state_dir = dir.path().join("nonexistent-state");
+    let state_s = state_dir.to_str().unwrap();
+    let now_s = NOW.to_string();
+
+    let out = run_caim(
+        &v,
+        &a,
+        &p,
+        &[
+            "match",
+            "--kind",
+            KIND,
+            "--state-dir",
+            state_s,
+            "--now",
+            &now_s,
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("take "), "{stdout}");
+    assert!(
+        !state_dir.exists(),
+        "dry-run match must not create state dir"
+    );
+
+    let out_json = run_caim(
+        &v,
+        &a,
+        &p,
+        &[
+            "--json",
+            "match",
+            "--kind",
+            KIND,
+            "--state-dir",
+            state_s,
+            "--now",
+            &now_s,
+        ],
+    );
+    assert_eq!(
+        out_json.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(plan["decision"]["action"], "take");
+    assert_eq!(plan["decision"]["account"], ACCOUNT);
+    assert_eq!(plan["decision"]["model"], MODEL);
+    assert!(
+        !state_dir.exists(),
+        "dry-run match must not create state dir"
+    );
+}
+
+#[test]
+fn match_metered_without_observations_does_not_take() {
+    let dir = tempfile::tempdir().unwrap();
+    write_catalogue(dir.path(), false, KIND);
+    let (v, a, p) = dirs(dir.path());
+    let state_dir = dir.path().join("nonexistent-state");
+    let state_s = state_dir.to_str().unwrap();
+    let now_s = NOW.to_string();
+
+    let out = run_caim(
+        &v,
+        &a,
+        &p,
+        &[
+            "match",
+            "--kind",
+            KIND,
+            "--state-dir",
+            state_s,
+            "--now",
+            &now_s,
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("no_eligible "), "{stdout}");
+    assert!(
+        !state_dir.exists(),
+        "dry-run match must not create state dir"
+    );
+
+    let out_json = run_caim(
+        &v,
+        &a,
+        &p,
+        &[
+            "--json",
+            "match",
+            "--kind",
+            KIND,
+            "--state-dir",
+            state_s,
+            "--now",
+            &now_s,
+        ],
+    );
+    assert_eq!(
+        out_json.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_ne!(plan["decision"]["action"], "take");
+    assert_eq!(plan["decision"]["action"], "no_eligible");
+    assert!(
+        !state_dir.exists(),
+        "dry-run match must not create state dir"
+    );
+}
+
+#[test]
+fn check_rejects_missing_vocab_kind_and_invalid_deadline_errors() {
+    let bad_dir = tempfile::tempdir().unwrap();
+    write_catalogue(bad_dir.path(), true, "unrelated-kind");
+    let (bv, ba, bp) = dirs(bad_dir.path());
+
+    let out = run_caim(&bv, &ba, &bp, &["check"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(KIND),
+        "stderr must name offending kind: {stderr}"
+    );
+
+    let ok_dir = tempfile::tempdir().unwrap();
+    write_catalogue(ok_dir.path(), true, KIND);
+    let (ov, oa, op) = dirs(ok_dir.path());
+    let state_dir = ok_dir.path().join("nonexistent-state");
+    let state_s = state_dir.to_str().unwrap();
+    let now_s = NOW.to_string();
+
+    let bad_deadline = run_caim(
+        &ov,
+        &oa,
+        &op,
+        &[
+            "match",
+            "--kind",
+            KIND,
+            "--type",
+            "deadline-then-upgrade",
+            "--deadline",
+            "not-a-date",
+            "--state-dir",
+            state_s,
+            "--now",
+            &now_s,
+        ],
+    );
+    assert_eq!(
+        bad_deadline.status.code(),
+        Some(1),
+        "stdout={}",
+        String::from_utf8_lossy(&bad_deadline.stdout)
+    );
+    assert!(
+        !state_dir.exists(),
+        "dry-run match must not create state dir"
+    );
+}

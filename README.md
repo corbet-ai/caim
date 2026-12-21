@@ -15,6 +15,23 @@ Matching for `cai` (letter `m` of `corbet-ai`).
 
 `cai-s` comes from `corbet-ai/cais` and `cai-o` currently comes from `corbet-ai/cai` (pending `caio`).
 
+## Binary
+
+The read-only `caim` binary exposes matching over declared `v/`/`a/`/`p/` directories without reserving slots, contacting providers, or fabricating observations. Live slot reservations stay in `cais`, observation readings stay in `caio`, and ranking stays outside `caim`.
+
+Global options (accepted on every subcommand):
+
+- `--vendors DIR` (default: `v`)
+- `--accounts DIR` (default: `a`)
+- `--profiles DIR` (default: `p`)
+- `--json`
+
+Commands:
+
+- `caim check` — load and validate the catalogue, reporting vendor, account, kind, and derived offer counts.
+- `caim offers [--kind K] [--tier T]` — print derived offers (one line per offer, or a JSON array with `--json`).
+- `caim match --kind K [--tier T] [--type now-any-tier|this-tier-wait|deadline-then-upgrade] [--zone public|private|confidential] [--price-limit free-only|included-only|any|max:N] [--deadline RFC3339] [--tools] [--min-context N] [--state-dir DIR] [--now EPOCH]` — evaluate an order dry-run with no observations and a read-only ledger snapshot (never creates or mutates `--state-dir`). Exits `0` whenever a plan is produced (including `wait` and `no_eligible`).
+
 ## Build and checks
 
 ```sh
