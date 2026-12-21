@@ -10,6 +10,7 @@ Matching for `cai` (letter `m` of `corbet-ai`).
 - Declared-order matching without ranking (`match_order`, `match_order_excluding`, `match_order_excluding_access`, `match_target_offer`, `offer_key_of`, `evaluate_pool_capacity`).
 - Kinds vocabulary loader (`load_kinds_vocab`, `validate_kinds_vocab`, `filter_kinds_by_shape`).
 - Fail-closed capacity: stale or missing observations grant no match except `unmetered` pools.
+- Review pairing (`plan_review`): a reviewer from another maker family than every builder; Muse never reviews Muse-built work. A verdict passes only when its first line is exactly `LAND` (`is_land_verdict`).
 
 ## Dependencies
 
@@ -30,6 +31,7 @@ Commands:
 
 - `caim check` — load and validate the catalogue, reporting vendor, account, kind, and derived offer counts.
 - `caim offers [--kind K] [--tier T]` — print derived offers (one line per offer, or a JSON array with `--json`).
+- `caim review --builder NAME [--builders a,b,c] --tier routine|critical|neon` — print the review pairing plan (`assign reviewer=… tier=…` or `refused reason=…`, or JSON with `--json`). Exits `0` whenever a plan is produced, including `refused`; contacts no reviewer and takes no slot.
 - `caim match --kind K [--tier T] [--type now-any-tier|this-tier-wait|deadline-then-upgrade] [--zone public|private|confidential] [--price-limit free-only|included-only|any|max:N] [--deadline RFC3339] [--tools] [--min-context N] [--state-dir DIR] [--now EPOCH]` — evaluate an order dry-run with no observations and a read-only ledger snapshot (never creates or mutates `--state-dir`). Exits `0` whenever a plan is produced (including `wait` and `no_eligible`).
 
 ## Build and checks

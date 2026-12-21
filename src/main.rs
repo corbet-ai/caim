@@ -2,7 +2,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
-use cai_m::{Catalog, Decision, Order, OrderType, PriceLimit, Zone, match_order};
+use cai_m::{
+    Catalog, Decision, Order, OrderType, PriceLimit, ReviewPlan, ReviewRequest, ReviewTier, Zone,
+    match_order, plan_review,
+};
 use cai_s::{Ledger, default_state_dir, now_secs};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
@@ -74,6 +77,18 @@ enum Cmd {
         #[arg(long)]
         now: Option<u64>,
     },
+    /// Choose a reviewer for a build without contacting any reviewer or taking a slot.
+    Review {
+        /// Primary builder maker name.
+        #[arg(long)]
+        builder: String,
+        /// Every maker that touched the chain, comma separated.
+        #[arg(long, value_delimiter = ',')]
+        builders: Vec<String>,
+        /// Review tier: routine, critical, or neon.
+        #[arg(long, value_parser = parse_review_tier)]
+        tier: ReviewTier,
+    },
 }
 
 #[derive(Serialize)]
@@ -111,6 +126,19 @@ fn parse_price_limit(raw: &str) -> Result<PriceLimit, String> {
     serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|err| {
         format!("invalid price limit {raw:?} (expected free-only|included-only|any|max:N): {err}")
     })
+}
+
+fn parse_review_tier(raw: &str) -> Result<ReviewTier, String> {
+    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|err| {
+        format!("invalid review tier {raw:?} (expected routine|critical|neon): {err}")
+    })
+}
+
+fn print_review_plan(plan: &ReviewPlan) {
+    match plan {
+        ReviewPlan::Assign { reviewer, tier } => println!("assign reviewer={reviewer} tier={tier}"),
+        ReviewPlan::Refused { reason } => println!("refused reason={reason}"),
+    }
 }
 
 fn print_decision(decision: &Decision) {
@@ -159,8 +187,34 @@ fn print_decision(decision: &Decision) {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
     match cli.command {
+        // Pure decision: reads no catalogue, takes no slot, touches no ledger.
+        Cmd::Review {
+            builder,
+            builders,
+            tier,
+        } => {
+            let plan = plan_review(&ReviewRequest {
+                builder,
+                builders,
+                tier,
+            });
+            if cli.json {
+                println!("{}", serde_json::to_string(&plan)?);
+            } else {
+                print_review_plan(&plan);
+            }
+        }
+        command => {
+            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
+            run_catalog(&cat, command, cli.json)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_catalog(cat: &Catalog, command: Cmd, json: bool) -> Result<()> {
+    match command {
         Cmd::Check => {
             let offers = cat.derive_offers();
             let counts = CheckCounts {
@@ -169,7 +223,7 @@ fn run(cli: Cli) -> Result<()> {
                 kinds: cat.kinds.len(),
                 offers: offers.len(),
             };
-            if cli.json {
+            if json {
                 println!("{}", serde_json::to_string(&counts)?);
             } else {
                 println!(
@@ -180,7 +234,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Offers { kind, tier } => {
             let offers = cat.offers_for_profile(kind.as_deref(), tier.as_deref())?;
-            if cli.json {
+            if json {
                 println!("{}", serde_json::to_string_pretty(&offers)?);
             } else {
                 for offer in offers {
@@ -223,13 +277,14 @@ fn run(cli: Cli) -> Result<()> {
             };
             let ledger = Ledger::new(default_state_dir(state_dir.as_deref()));
             let now_epoch = now.unwrap_or_else(now_secs);
-            let plan = match_order(&cat, &order, &[], &ledger, now_epoch)?;
-            if cli.json {
+            let plan = match_order(cat, &order, &[], &ledger, now_epoch)?;
+            if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
                 print_decision(&plan.decision);
             }
         }
+        Cmd::Review { .. } => unreachable!("review is handled before catalogue loading"),
     }
     Ok(())
 }

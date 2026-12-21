@@ -244,6 +244,77 @@ fn match_metered_without_observations_does_not_take() {
 }
 
 #[test]
+fn review_pairs_across_maker_families() {
+    let dir = tempfile::tempdir().unwrap();
+    write_catalogue(dir.path(), true, KIND);
+    let (v, a, p) = dirs(dir.path());
+
+    // Muse builder on the routine tier: refused, and still exit 0 (a plan was produced).
+    let out = run_caim(
+        &v,
+        &a,
+        &p,
+        &["review", "--builder", "go", "--tier", "routine"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("refused "), "{stdout}");
+
+    // Muse builder on the neon tier: the Neon pilot reviews it.
+    let out_json = run_caim(
+        &v,
+        &a,
+        &p,
+        &["--json", "review", "--builder", "go", "--tier", "neon"],
+    );
+    assert_eq!(
+        out_json.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(plan["plan"], "assign");
+    assert_eq!(plan["reviewer"], "neon-google-plan");
+    assert_eq!(plan["tier"], "neon");
+
+    // Google builder on the routine tier: the notebook reviewer.
+    let out = run_caim(
+        &v,
+        &a,
+        &p,
+        &["review", "--builder", "agy", "--tier", "routine"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.starts_with("assign reviewer=notebook-sonnet (claude) tier=routine"),
+        "{stdout}"
+    );
+
+    // An unknown tier is a usage error, not a plan.
+    let bad = run_caim(
+        &v,
+        &a,
+        &p,
+        &["review", "--builder", "go", "--tier", "bogus"],
+    );
+    assert_eq!(bad.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("bogus"), "{stderr}");
+}
+
+#[test]
 fn check_rejects_missing_vocab_kind_and_invalid_deadline_errors() {
     let bad_dir = tempfile::tempdir().unwrap();
     write_catalogue(bad_dir.path(), true, "unrelated-kind");

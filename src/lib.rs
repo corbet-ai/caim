@@ -7,6 +7,7 @@
 pub mod data;
 pub mod kinds;
 pub mod order;
+pub mod review;
 
 pub use data::{
     Access, AccessPath, Account, AccountFloor, BillingForm, BriefVia, Catalog, KindProfile, Model,
@@ -21,4 +22,7 @@ pub use order::{
     Decision, MatchPlan, Order, OrderType, PoolCapacity, PriceLimit, SkippedOffer,
     evaluate_pool_capacity, match_order, match_order_excluding, match_order_excluding_access,
     match_target_offer, offer_key_of,
+};
+pub use review::{
+    MakerFamily, ReviewPlan, ReviewRequest, ReviewTier, is_land_verdict, plan_review,
 };
