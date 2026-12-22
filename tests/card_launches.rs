@@ -88,8 +88,16 @@ fn files_that_date_their_facts_are_read() {
 
 /// The vendor files of the `caiv` this crate is pinned to.
 fn pinned_vendor_dir() -> PathBuf {
+    // Offline, only what a build for this machine fetched is there to be asked about.
+    let version = Command::new(env!("CARGO")).arg("-vV").output().unwrap();
+    let version = String::from_utf8(version.stdout).unwrap();
+    let host = version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .unwrap();
     let out = Command::new(env!("CARGO"))
         .args(["metadata", "--format-version", "1", "--locked", "--offline"])
+        .args(["--filter-platform", host])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .unwrap();

@@ -420,3 +420,25 @@ fn check_rejects_missing_vocab_kind_and_invalid_deadline_errors() {
         "dry-run match must not create state dir"
     );
 }
+
+#[test]
+fn an_added_observer_field_is_passed_over_with_a_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    write_catalogue(dir.path(), true, KIND);
+    let (v, a, p) = dirs(dir.path());
+    let file = a.join("acme-main.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!("{text}[pools.observer]\nkind = \"none\"\nadded = 1\n"),
+    )
+    .unwrap();
+
+    let out = run_caim(&v, &a, &p, &["check"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert!(
+        stderr.contains("notice: ") && stderr.contains("1 unknown field(s) in pools.0.observer"),
+        "{stderr}"
+    );
+}
