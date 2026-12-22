@@ -1806,6 +1806,7 @@ title = "V"
 [[access]]
 id = "a1"
 path = "h"
+timeout_secs = 600
 argv = ["true", "{model}"]
 [[models]]
 id = "m-multi"
@@ -1969,6 +1970,7 @@ title = "V"
 [[access]]
 id = "a1"
 path = "h"
+timeout_secs = 600
 argv = ["true", "{model}"]
 [[models]]
 id = "allowed-m"
@@ -2281,6 +2283,7 @@ title = "V"
 id = "a1"
 path = "h"
 lanes = 1
+timeout_secs = 600
 argv = ["true", "{model}"]
 [[models]]
 id = "m-fast"

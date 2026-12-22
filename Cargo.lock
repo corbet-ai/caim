@@ -69,8 +69,10 @@ name = "cai-m"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "caih 0.1.0 (git+https://git.corbet.ch/corbet-ai/caih.git?rev=8444a093155584d4f2b795059b2ea37e2ea6a30a)",
  "caio",
  "cais",
+ "caiv",
  "clap",
  "serde",
  "serde_json",
@@ -93,12 +95,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "caih"
+version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-ai/caih.git?rev=8444a093155584d4f2b795059b2ea37e2ea6a30a#8444a093155584d4f2b795059b2ea37e2ea6a30a"
+dependencies = [
+ "anyhow",
+ "cfrgl",
+ "libc",
+ "nix",
+ "serde",
+ "serde_ignored",
+ "serde_json",
+ "toml",
+ "wait-timeout",
+]
+
+[[package]]
 name = "caio"
 version = "0.1.0"
 source = "git+https://git.corbet.ch/corbet-ai/caio.git?rev=6cc8dce6f99901f8b93694983ed4a4d880efd0b1#6cc8dce6f99901f8b93694983ed4a4d880efd0b1"
 dependencies = [
  "anyhow",
- "caih",
+ "caih 0.1.0 (git+https://git.corbet.ch/corbet-ai/caih.git?rev=3a7a702fce9ff6e5c984ee7be8c5e5fb1e937e64)",
  "clap",
  "serde",
  "serde_json",
@@ -118,6 +136,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "caiv"
+version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-ai/caiv.git?rev=4e5bbad5e85134917063799ee93320ebdfd78b08#4e5bbad5e85134917063799ee93320ebdfd78b08"
+dependencies = [
+ "anyhow",
+ "caio",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -128,6 +157,14 @@ name = "cfg_aliases"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+
+[[package]]
+name = "cfrgl"
+version = "0.5.5"
+source = "git+https://git.corbet.ch/corbet-forge/cidl.git?rev=aae407c850c359b06bdcced5457e442c8a6a5aaa#aae407c850c359b06bdcced5457e442c8a6a5aaa"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "clap"
@@ -349,6 +386,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

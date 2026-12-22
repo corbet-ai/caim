@@ -6,6 +6,8 @@ Matching for `cai` (letter `m` of `corbet-ai`).
 
 - Strict `v/`/`a/`/`p/` loader and cross-validation (`Catalog::load`).
 - Runtime derivation of executable offers (`model × vendor × account × access path × quota pools × price × zones`, never stored).
+- The vendor files are read with `caiv`, their owner. Account, pool and kind-profile files may date their facts (`as_of`, `source`); `caim` accepts both and uses neither.
+- An access that declares no `argv` leaves the launch to the harness card its `harness` names: an offer of it is runnable when that card has a launch for the model, and carries that launch's command, brief delivery, output and time limit.
 - Order contract (`Order`, `OrderType`, `PriceLimit`, `Zone`).
 - Declared-order matching without ranking (`match_order`, `match_order_excluding`, `match_order_excluding_access`, `match_target_offer`, `offer_key_of`, `evaluate_pool_capacity`).
 - Kinds vocabulary loader (`load_kinds_vocab`, `validate_kinds_vocab`, `filter_kinds_by_shape`).
@@ -14,7 +16,7 @@ Matching for `cai` (letter `m` of `corbet-ai`).
 
 ## Dependencies
 
-`cais` comes from `corbet-ai/cais` and `caio` from `corbet-ai/caio`, both rev-pinned git dependencies.
+`cais`, `caio`, `caiv` and `caih` (the harness cards) come from their `corbet-ai` repositories, all rev-pinned git dependencies.
 
 ## Binary
 

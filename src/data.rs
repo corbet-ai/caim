@@ -6,37 +6,18 @@ use std::fmt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use caih::{BriefViaCard, CardLaunch, HarnessCard};
 use caio::{ObserverConfig, PoolTarget};
+use caiv::load_vendors;
 use serde::{Deserialize, Serialize};
 
 use crate::kinds::{KindEntry, load_kinds_vocab};
 
-/// Access path letter from the signed `corbet-ai` table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AccessPath {
-    G,
-    H,
-    J,
-    R,
-}
-
-impl AccessPath {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AccessPath::G => "g",
-            AccessPath::H => "h",
-            AccessPath::J => "j",
-            AccessPath::R => "r",
-        }
-    }
-}
-
-impl fmt::Display for AccessPath {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+// The vendor files have one owner, caiv: its types and its loader.
+pub use caiv::{
+    Access, AccessPath, BriefVia, Model, OfferFloor, Vendor, expand_argv_model_and_file,
+    validate_argv_template,
+};
 
 /// Commercial form of an account (data field on `a/`, never a separate letter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -90,28 +71,6 @@ impl fmt::Display for Zone {
     }
 }
 
-/// How the brief is passed to a subprocess (never in argv).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum BriefVia {
-    #[default]
-    Stdin,
-    FileArg,
-}
-
-/// Harness stdout format (stored as string to avoid a dependency cycle with `caih`).
-fn default_output() -> String {
-    "text".into()
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_timeout() -> u64 {
-    1800
-}
-
 fn default_capacity() -> f64 {
     100.0
 }
@@ -132,18 +91,11 @@ fn default_declared_unmeasured() -> String {
     "declared, unmeasured".into()
 }
 
+/// Seconds of a launch that neither the access nor a card limits.
+const DEFAULT_TIMEOUT_SECS: u64 = 1800;
+
 fn default_retry_after_secs() -> u64 {
     300
-}
-
-/// Minimum remaining percent on a meter required before an offer serves orders of `kind`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OfferFloor {
-    /// Order kind (e.g. `"planning"`) or `"*"` for all kinds.
-    pub kind: String,
-    pub meter: caio::MeterKind,
-    pub min_percent: f64,
 }
 
 /// Account-level floor optionally scoped to specific model ids.
@@ -155,106 +107,6 @@ pub struct AccountFloor {
     pub min_percent: f64,
     #[serde(default)]
     pub models: Vec<String>,
-}
-
-/// One access method offered by a vendor (`v/<vendor>.toml`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Access {
-    pub id: String,
-    /// Harness card id (`h/cards/<id>.toml`) that launches this access; defaults to the binary.
-    #[serde(default)]
-    pub harness: String,
-    pub path: AccessPath,
-    #[serde(default = "default_true")]
-    pub tools: bool,
-    #[serde(default = "default_output")]
-    pub output: String,
-    #[serde(default = "default_timeout")]
-    pub timeout_secs: u64,
-    #[serde(default)]
-    pub argv: Vec<String>,
-    #[serde(default)]
-    pub brief_via: BriefVia,
-    #[serde(default)]
-    pub endpoint: String,
-    #[serde(default)]
-    pub note: String,
-    /// Parallel lanes for offers through this access (declared per offer on the vendor);
-    /// 0 = fall back to the model/account lane declaration, then unlimited.
-    #[serde(default)]
-    pub lanes: u32,
-    /// Review-only access (Astra): never for builds, only reviewer orders. Pure data.
-    #[serde(default)]
-    pub review_only: bool,
-    /// Declared cooldown in seconds when a quota refusal reports no reset time.
-    #[serde(default)]
-    pub retry_after_secs: Option<u64>,
-    /// Meter floors required before this access serves matching order kinds.
-    #[serde(default)]
-    pub floors: Vec<OfferFloor>,
-}
-
-/// One model offered by a vendor (`v/<vendor>.toml`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Model {
-    pub id: String,
-    #[serde(default)]
-    pub label: String,
-    pub maker: String,
-    /// When a routed pool cannot guarantee one maker, declare `["any"]` (or explicit candidates).
-    #[serde(default)]
-    pub possible_makers: Vec<String>,
-    #[serde(default)]
-    pub context_tokens: Option<u64>,
-    #[serde(default)]
-    pub access: Vec<String>,
-    /// Parallel lanes for offers of this model (declared per offer on the vendor).
-    #[serde(default)]
-    pub lanes: u32,
-    #[serde(default)]
-    pub quota_group: Option<String>,
-    #[serde(default)]
-    pub price_input_per_mtok: Option<f64>,
-    #[serde(default)]
-    pub price_output_per_mtok: Option<f64>,
-    #[serde(default)]
-    pub note: String,
-    /// Declared cooldown in seconds when a quota refusal reports no reset time.
-    #[serde(default)]
-    pub retry_after_secs: Option<u64>,
-    /// Meter floors required before this model serves matching order kinds.
-    #[serde(default)]
-    pub floors: Vec<OfferFloor>,
-}
-
-impl Model {
-    /// True when this model is routed/opaque and cannot prove a specific maker exclusion.
-    pub fn is_routed_maker(&self) -> bool {
-        matches!(
-            self.maker.to_ascii_lowercase().as_str(),
-            "routed" | "pool" | "unknown"
-        ) || self
-            .possible_makers
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case("any") || m.eq_ignore_ascii_case("unknown"))
-    }
-}
-
-/// Vendor declaration (`v/<vendor>.toml`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Vendor {
-    #[serde(skip)]
-    pub name: String,
-    pub title: String,
-    #[serde(default)]
-    pub notes: String,
-    #[serde(default)]
-    pub access: Vec<Access>,
-    #[serde(default)]
-    pub models: Vec<Model>,
 }
 
 /// One quota pool declared on an account (`a/<account>.toml`).
@@ -284,6 +136,12 @@ pub struct PoolDecl {
     /// Declared cooldown in seconds when a quota refusal reports no reset time.
     #[serde(default)]
     pub retry_after_secs: Option<u64>,
+    /// Day the facts here were read, `YYYY-MM-DD`; kept for the owner of the format, unused here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+    /// Where they were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Account and entitlement declaration (`a/<account>.toml`).
@@ -314,6 +172,12 @@ pub struct Account {
     /// Meter floors required before this account serves matching order kinds.
     #[serde(default)]
     pub floors: Vec<AccountFloor>,
+    /// Day the facts here were read, `YYYY-MM-DD`; kept for the owner of the format, unused here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+    /// Where they were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Global declared account order (`p/order.toml`).
@@ -377,6 +241,12 @@ pub struct KindProfile {
     pub default_tier: String,
     #[serde(default)]
     pub tiers: Vec<TierProfile>,
+    /// Day the facts here were read, `YYYY-MM-DD`; kept for the owner of the format, unused here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+    /// Where they were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Derived executable offer (computed at runtime, never stored).
@@ -434,74 +304,8 @@ pub struct Catalog {
     pub order: ProfileOrder,
     pub kinds: BTreeMap<String, KindProfile>,
     pub kinds_vocab: Vec<KindEntry>,
-}
-
-/// Validate `argv` templates: `{brief}` is strictly forbidden (never put a brief in argv). Only
-/// `{model}` and `{brief_file}` are allowed.
-pub fn validate_argv_template(argv: &[String], brief_via: BriefVia, ctx: &str) -> Result<()> {
-    let mut has_brief_file = false;
-    for arg in argv {
-        let mut rest = arg.as_str();
-        while let Some(i) = rest.find('{') {
-            let after = &rest[i + 1..];
-            let Some(j) = after.find('}') else { break };
-            let name = &after[..j];
-            let word =
-                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if word {
-                if name == "brief" {
-                    bail!(
-                        "{ctx}: forbidden placeholder {{brief}} in argv; pass brief via stdin or {{brief_file}}"
-                    );
-                }
-                if name == "brief_file" {
-                    has_brief_file = true;
-                } else if !matches!(name, "model" | "workdir" | "timeout_s") {
-                    bail!("{ctx}: unknown placeholder {{{name}}} in {arg:?}");
-                }
-            }
-            rest = &after[j + 1..];
-        }
-    }
-    if brief_via == BriefVia::FileArg && !has_brief_file {
-        bail!("{ctx}: brief_via = \"file-arg\" requires {{brief_file}} in argv");
-    }
-    Ok(())
-}
-
-/// Single-pass expansion of `{model}` and `{brief_file}` (never brief contents).
-pub fn expand_argv_model_and_file(
-    argv: &[String],
-    model: &str,
-    brief_file: Option<&str>,
-) -> Result<Vec<String>> {
-    let mut out = Vec::with_capacity(argv.len());
-    for arg in argv {
-        let mut buf = String::with_capacity(arg.len());
-        let mut rest = arg.as_str();
-        while let Some(i) = rest.find('{') {
-            buf.push_str(&rest[..i]);
-            let after = &rest[i + 1..];
-            if let Some(m) = after.strip_prefix("model}") {
-                buf.push_str(model);
-                rest = m;
-            } else if let Some(bf) = after.strip_prefix("brief_file}") {
-                match brief_file {
-                    Some(path) => buf.push_str(path),
-                    None => buf.push_str("{brief_file}"),
-                }
-                rest = bf;
-            } else if after.starts_with("brief}") {
-                bail!("forbidden placeholder {{brief}} in argv");
-            } else {
-                buf.push('{');
-                rest = after;
-            }
-        }
-        buf.push_str(rest);
-        out.push(buf);
-    }
-    Ok(out)
+    /// The harness cards, for the accesses that leave their launch to a card.
+    cards: Vec<HarnessCard>,
 }
 
 impl Catalog {
@@ -527,6 +331,7 @@ impl Catalog {
             order,
             kinds,
             kinds_vocab,
+            cards: caih::embedded_cards()?,
         };
         catalog.validate()?;
         Ok(catalog)
@@ -557,21 +362,6 @@ impl Catalog {
             for acc in &vendor.access {
                 if !access_ids.insert(acc.id.as_str()) {
                     bail!("vendor {}: duplicate access id {:?}", vendor.name, acc.id);
-                }
-                if !matches!(acc.output.as_str(), "text" | "claude-json" | "agy-json") {
-                    bail!(
-                        "vendor {}: access {} has unknown output {:?}",
-                        vendor.name,
-                        acc.id,
-                        acc.output
-                    );
-                }
-                if !acc.argv.is_empty() {
-                    validate_argv_template(
-                        &acc.argv,
-                        acc.brief_via,
-                        &format!("vendor {} access {}", vendor.name, acc.id),
-                    )?;
                 }
                 for f in &acc.floors {
                     validate_floor(
@@ -888,8 +678,9 @@ impl Catalog {
                         acc,
                         model,
                         access,
+                        card_launch(&self.cards, access, &model.id),
                         quota_pools.clone(),
-                        enabled_on_account && !access.argv.is_empty(),
+                        enabled_on_account,
                         None,
                         None,
                         None,
@@ -983,15 +774,15 @@ impl Catalog {
                 .and_then(|aid| vendor.access.iter().find(|a| &a.id == aid))?
         };
         let enabled = acc.enabled_access.iter().any(|a| a == &access.id);
-        let runnable = enabled && !access.argv.is_empty();
         let quota_pools = self.quota_pools_for(acc, model);
         Some(build_offer(
             vendor,
             acc,
             model,
             access,
+            card_launch(&self.cards, access, &model.id),
             quota_pools,
-            runnable,
+            enabled,
             Some(kp.kind.clone()),
             Some(tp.id.clone()),
             Some(c.status.clone()),
@@ -1014,14 +805,34 @@ impl Catalog {
     }
 }
 
+/// The launch for `model` of the card that `access` names, where the access declares no command
+/// of its own: the card's launch whose command names the model after the card's model flag.
+fn card_launch<'c>(
+    cards: &'c [HarnessCard],
+    access: &Access,
+    model: &str,
+) -> Option<&'c CardLaunch> {
+    if !access.argv.is_empty() {
+        return None;
+    }
+    let card = cards.iter().find(|card| card.harness == access.harness)?;
+    card.launches.iter().find(|launch| {
+        launch
+            .argv
+            .windows(2)
+            .any(|pair| pair[0] == card.model_flag && pair[1] == model)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_offer(
     vendor: &Vendor,
     acc: &Account,
     model: &Model,
     access: &Access,
+    launch: Option<&CardLaunch>,
     quota_pools: Vec<String>,
-    runnable: bool,
+    enabled: bool,
     kind: Option<String>,
     tier: Option<String>,
     status: Option<String>,
@@ -1038,11 +849,25 @@ fn build_offer(
         (BillingForm::Metered, _, _) => "metered".into(),
     };
 
-    let argv = if access.argv.is_empty() {
-        Vec::new()
-    } else {
-        expand_argv_model_and_file(&access.argv, &model.id, None).unwrap_or_default()
+    // The access' own command, or else the launch its harness card holds for this model.
+    let (argv, output, timeout_secs, brief_via) = match launch {
+        Some(launch) => (
+            launch.argv.clone(),
+            launch.output.clone(),
+            launch.timeout_secs,
+            match launch.brief_via {
+                BriefViaCard::Stdin => BriefVia::Stdin,
+                BriefViaCard::FileArg => BriefVia::FileArg,
+            },
+        ),
+        None => (
+            expand_argv_model_and_file(&access.argv, &model.id, None).unwrap_or_default(),
+            access.output.clone(),
+            access.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS),
+            access.brief_via.unwrap_or_default(),
+        ),
     };
+    let runnable = enabled && !argv.is_empty();
 
     // Lanes belong to the offer: access declaration wins, then the model's, then the
     // account pool's (legacy). A balance still belongs to the pool.
@@ -1126,9 +951,9 @@ fn build_offer(
         tools: access.tools,
         context_tokens: model.context_tokens,
         runnable,
-        output: access.output.clone(),
-        timeout_secs: access.timeout_secs,
-        brief_via: access.brief_via,
+        output,
+        timeout_secs,
+        brief_via,
         argv,
         harness,
         lanes,
@@ -1139,27 +964,6 @@ fn build_offer(
         tier,
         status,
     }
-}
-
-fn load_vendors(dir: &Path) -> Result<BTreeMap<String, Vendor>> {
-    let mut out = BTreeMap::new();
-    for entry in std::fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))? {
-        let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-            continue;
-        }
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .context("vendor file stem")?
-            .to_owned();
-        let text = std::fs::read_to_string(&path)?;
-        let mut v: Vendor =
-            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
-        v.name = name.clone();
-        out.insert(name, v);
-    }
-    Ok(out)
 }
 
 fn load_accounts(dir: &Path) -> Result<BTreeMap<String, Account>> {
