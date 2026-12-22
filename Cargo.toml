@@ -17,9 +17,9 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"
 caih = { git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "8444a093155584d4f2b795059b2ea37e2ea6a30a", version = "0.1.0" }
-caio = { git = "https://git.corbet.ch/corbet-ai/caio.git", rev = "6cc8dce6f99901f8b93694983ed4a4d880efd0b1", version = "0.1.0" }
-cais = { git = "https://git.corbet.ch/corbet-ai/cais.git", rev = "2ead922b17ba3ec4f44a8dea6dbc895e481373a7", version = "0.1.0" }
-caiv = { git = "https://git.corbet.ch/corbet-ai/caiv.git", rev = "4e5bbad5e85134917063799ee93320ebdfd78b08", version = "0.1.0", default-features = false }
+caio = { git = "https://git.corbet.ch/corbet-ai/caio.git", rev = "d43fc9bfb881aa9fd0fe8a82615e92e9b8906637", version = "0.1.0" }
+cais = { git = "https://git.corbet.ch/corbet-ai/cais.git", rev = "763990339472bbb73d55ba18d604008292891fb8", version = "0.1.0" }
+caiv = { git = "https://git.corbet.ch/corbet-ai/caiv.git", rev = "38b596ff5ce2e1f9153879eba2e06014a4e943a9", version = "0.1.0", default-features = false }
 
 [dev-dependencies]
 tempfile = "3.27.0"
