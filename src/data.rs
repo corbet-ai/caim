@@ -1,5 +1,7 @@
-//! Strict loaders and cross-validation for `v/` (vendors), `a/` (accounts), and `p/` (profiles),
-//! plus dynamic derivation of executable offers.
+//! Loaders and cross-validation for `v/` (vendors), `a/` (accounts), and `p/` (profiles), plus
+//! dynamic derivation of executable offers. The files belong to other repositories: they are
+//! read with `caiv`'s reader, which passes over an added field and refuses one about zones,
+//! prices or rights.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -8,7 +10,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use caih::{BriefViaCard, CardLaunch, HarnessCard};
 use caio::{ObserverConfig, PoolTarget};
-use caiv::load_vendors;
+use caiv::{load_vendors, read};
 use serde::{Deserialize, Serialize};
 
 use crate::kinds::{KindEntry, load_kinds_vocab};
@@ -100,7 +102,6 @@ fn default_retry_after_secs() -> u64 {
 
 /// Account-level floor optionally scoped to specific model ids.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AccountFloor {
     pub kind: String,
     pub meter: caio::MeterKind,
@@ -111,7 +112,6 @@ pub struct AccountFloor {
 
 /// One quota pool declared on an account (`a/<account>.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PoolDecl {
     pub id: String,
     #[serde(default)]
@@ -144,9 +144,18 @@ pub struct PoolDecl {
     pub source: Option<String>,
 }
 
+/// An account that is switched off: never offered by itself, not even as the only one; a job
+/// may still name it ([`crate::match_target_offer`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Off {
+    /// Day it was switched off, `YYYY-MM-DD`.
+    pub since: String,
+    /// Why.
+    pub reason: String,
+}
+
 /// Account and entitlement declaration (`a/<account>.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Account {
     #[serde(skip)]
     pub name: String,
@@ -164,6 +173,9 @@ pub struct Account {
     /// Review-only account (Astra): never for builds, only reviewer orders. Pure data.
     #[serde(default)]
     pub review_only: bool,
+    /// Present: the account is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off: Option<Off>,
     #[serde(default)]
     pub pools: Vec<PoolDecl>,
     /// Declared cooldown in seconds when a quota refusal reports no reset time.
@@ -182,7 +194,6 @@ pub struct Account {
 
 /// Global declared account order (`p/order.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProfileOrder {
     #[serde(default = "default_declared_unmeasured")]
     pub status: String,
@@ -191,7 +202,6 @@ pub struct ProfileOrder {
 
 /// Proven/declared settings for one `(kind, tier)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TierSettings {
     #[serde(default)]
     pub tools: Option<bool>,
@@ -207,7 +217,6 @@ pub struct TierSettings {
 
 /// One candidate entry within a tier's declared order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProfileCandidate {
     pub account: String,
     pub model: String,
@@ -219,7 +228,6 @@ pub struct ProfileCandidate {
 
 /// One tier on a kind's ladder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TierProfile {
     pub id: String,
     #[serde(default)]
@@ -233,7 +241,6 @@ pub struct TierProfile {
 
 /// Kind profile (`p/kinds/<kind>.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct KindProfile {
     pub kind: String,
     #[serde(default)]
@@ -313,11 +320,7 @@ impl Catalog {
     pub fn load(v_dir: &Path, a_dir: &Path, p_dir: &Path) -> Result<Self> {
         let vendors = load_vendors(v_dir)?;
         let accounts = load_accounts(a_dir)?;
-        let order_path = p_dir.join("order.toml");
-        let order_text = std::fs::read_to_string(&order_path)
-            .with_context(|| format!("cannot read {}", order_path.display()))?;
-        let order: ProfileOrder = toml::from_str(&order_text)
-            .with_context(|| format!("parse {}", order_path.display()))?;
+        let order: ProfileOrder = read_file(&p_dir.join("order.toml"))?;
         let kinds = load_kinds(&p_dir.join("kinds"))?;
         let kinds_vocab_path = p_dir.join("kinds.toml");
         let kinds_vocab = if kinds_vocab_path.exists() {
@@ -656,8 +659,21 @@ impl Catalog {
     }
 
     /// Derive every executable offer (`model x vendor x account x access x pools x price x zones`)
-    /// in declared `account_order`. Never stored on disk.
+    /// in declared `account_order`, without those of accounts that are off. Never stored on
+    /// disk.
     pub fn derive_offers(&self) -> Vec<Offer> {
+        let mut out = self.named_offers();
+        out.retain(|offer| self.off(&offer.account).is_none());
+        out
+    }
+
+    /// Why `account` is off, if it is.
+    pub(crate) fn off(&self, account: &str) -> Option<&Off> {
+        self.accounts.get(account)?.off.as_ref()
+    }
+
+    /// Every offer a job can name, those of accounts that are off among them.
+    pub(crate) fn named_offers(&self) -> Vec<Offer> {
         let mut out = Vec::new();
         for acc_name in self.ordered_account_names() {
             let acc = &self.accounts[acc_name];
@@ -708,7 +724,9 @@ impl Catalog {
                     }
                     matched_tier = true;
                     for c in &tp.candidates {
-                        if let Some(offer) = self.derive_candidate_offer(kp, tp, c) {
+                        if self.off(&c.account).is_none()
+                            && let Some(offer) = self.derive_candidate_offer(kp, tp, c)
+                        {
                             out.push(offer);
                         }
                     }
@@ -730,7 +748,9 @@ impl Catalog {
                 continue;
             }
             for c in &tp.candidates {
-                if let Some(offer) = self.derive_candidate_offer(kp, tp, c) {
+                if self.off(&c.account).is_none()
+                    && let Some(offer) = self.derive_candidate_offer(kp, tp, c)
+                {
                     out.push(offer);
                 }
             }
@@ -966,6 +986,16 @@ fn build_offer(
     }
 }
 
+/// Read one data file of another repository: see [`caiv::read`].
+pub(crate) fn read_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    read::parse(&text)
+        .with_context(|| format!("parse {}", path.display()))?
+        .accept(path, false)
+        .map_err(anyhow::Error::msg)
+}
+
 fn load_accounts(dir: &Path) -> Result<BTreeMap<String, Account>> {
     let mut out = BTreeMap::new();
     for entry in std::fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))? {
@@ -978,9 +1008,7 @@ fn load_accounts(dir: &Path) -> Result<BTreeMap<String, Account>> {
             .and_then(|s| s.to_str())
             .context("account file stem")?
             .to_owned();
-        let text = std::fs::read_to_string(&path)?;
-        let mut a: Account =
-            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        let mut a: Account = read_file(&path)?;
         a.name = name.clone();
         out.insert(name, a);
     }
@@ -994,9 +1022,7 @@ fn load_kinds(dir: &Path) -> Result<BTreeMap<String, KindProfile>> {
         if path.extension().and_then(|e| e.to_str()) != Some("toml") {
             continue;
         }
-        let text = std::fs::read_to_string(&path)?;
-        let kp: KindProfile =
-            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        let kp: KindProfile = read_file(&path)?;
         out.insert(kp.kind.clone(), kp);
     }
     Ok(out)

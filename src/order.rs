@@ -412,6 +412,18 @@ pub fn match_order_excluding_access(
                 continue;
             }
 
+            if let Some(off) = catalog.off(&cand.account) {
+                skipped.push(SkippedOffer {
+                    account: cand.account.clone(),
+                    model: cand.model.clone(),
+                    tier: tp.id.clone(),
+                    reason: format!(
+                        "account {} is off since {}: {}",
+                        cand.account, off.since, off.reason
+                    ),
+                });
+                continue;
+            }
             let Some(offer) = catalog.derive_candidate_offer(kp, tp, cand) else {
                 let reason = if catalog.is_model_disallowed(&cand.account, &cand.model) {
                     format!(
@@ -877,7 +889,8 @@ pub fn match_target_offer(
     now_secs: u64,
 ) -> Result<MatchPlan> {
     let tier = order.tier.clone().unwrap_or_else(|| "eval".into());
-    let Some(offer) = catalog.derive_offers().into_iter().find(|o| {
+    // The job names the account, so one that is off serves it too.
+    let Some(offer) = catalog.named_offers().into_iter().find(|o| {
         o.account == account && o.model == model && access.is_none_or(|a| o.access_id == a)
     }) else {
         let reason = if catalog.is_model_disallowed(account, model) {

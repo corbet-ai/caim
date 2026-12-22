@@ -11,8 +11,8 @@ pub mod review;
 
 pub use data::{
     Access, AccessPath, Account, AccountFloor, BillingForm, BriefVia, Catalog, KindProfile, Model,
-    Offer, OfferFloor, PoolDecl, ProfileCandidate, ProfileOrder, TierProfile, TierSettings, Vendor,
-    Zone, expand_argv_model_and_file,
+    Off, Offer, OfferFloor, PoolDecl, ProfileCandidate, ProfileOrder, TierProfile, TierSettings,
+    Vendor, Zone, expand_argv_model_and_file,
 };
 pub use kinds::{
     ALLOWED_MODALITIES, ALLOWED_ORIGINS, ALLOWED_SHAPES, KindEntry, filter_kinds_by_shape,

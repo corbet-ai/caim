@@ -4,7 +4,8 @@ Matching for `cai` (letter `m` of `corbet-ai`).
 
 ## What it does
 
-- Strict `v/`/`a/`/`p/` loader and cross-validation (`Catalog::load`).
+- `v/`/`a/`/`p/` loader and cross-validation (`Catalog::load`). The files belong to other repositories and are read with `caiv`'s reader: an added field is passed over with a notice, one about zones, prices or rights (`serves` among them) refuses the file, and so does a newer `schema`. A field added inside an observer declaration still refuses it (`caio`'s type).
+- An account with `off = { since, reason }` is never offered, not even when it is the only one: `match` skips it with that reason and `offers` leaves it out. A job that names it (`match_target_offer`) is served.
 - Runtime derivation of executable offers (`model × vendor × account × access path × quota pools × price × zones`, never stored).
 - The vendor files are read with `caiv`, their owner. Account, pool and kind-profile files may date their facts (`as_of`, `source`); `caim` accepts both and uses neither.
 - An access that declares no `argv` leaves the launch to the harness card its `harness` names: an offer of it is runnable when that card has a launch for the model, and carries that launch's command, brief delivery, output and time limit.
