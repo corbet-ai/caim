@@ -398,6 +398,7 @@ pub fn match_order_excluding_access(
     for (tidx, tp) in &tier_sequence {
         let is_req_tier = *tidx == req_idx;
         let min_ctx = order.min_context_tokens.or(tp.settings.min_context_tokens);
+        let needs_tools = order.tools || tp.settings.tools == Some(true);
 
         for cand in &tp.candidates {
             let triple_attempted = skip_access.iter().any(|(a, m, acc)| {
@@ -464,7 +465,7 @@ pub fn match_order_excluding_access(
                 });
                 continue;
             }
-            if let Some(reason) = static_reject_reason(&offer, order, min_ctx) {
+            if let Some(reason) = static_reject_reason(&offer, order, needs_tools, min_ctx) {
                 skipped.push(SkippedOffer {
                     account: offer.account.clone(),
                     model: offer.model.clone(),
@@ -489,7 +490,7 @@ pub fn match_order_excluding_access(
             // Evaluate EVERY pool on this offer (including shared pools) under fail-closed rules.
             let eval =
                 evaluate_offer_pools(catalog, &offer, order, &obs_by_pool, &snapshot, now_secs)?;
-            if is_req_tier {
+            if is_req_tier && eval.blocked_reason.is_some() {
                 req_tier_resets.extend(eval.resets);
             }
 
@@ -620,7 +621,7 @@ pub fn match_order_excluding_access(
                         Some(offer),
                         plans,
                     )
-                } else if req_tier_known_blocked_count > 0 {
+                } else if req_tier_known_blocked_count > 0 || req_tier_lane_blocked_count > 0 {
                     (
                         Decision::Wait {
                             tier: req_tier_id.to_owned(),
@@ -708,6 +709,23 @@ struct OfferPoolEval {
     resets: Vec<(u64, String)>,
 }
 
+/// Keep the reset time of one thing that blocks an offer, or note that none was said.
+/// A reset that is already past or now is no reason to wait.
+fn note_reset(
+    resets_at: Option<&str>,
+    now_secs: u64,
+    resets: &mut Vec<(u64, String)>,
+    unsaid: &mut bool,
+) {
+    match resets_at
+        .and_then(|r| Some((caio::time::parse_rfc3339(r)?, r.to_owned())))
+        .filter(|(ep, _)| *ep > now_secs)
+    {
+        Some(reset) => resets.push(reset),
+        None => *unsaid = true,
+    }
+}
+
 fn evaluate_offer_pools(
     catalog: &Catalog,
     offer: &Offer,
@@ -718,19 +736,14 @@ fn evaluate_offer_pools(
 ) -> Result<OfferPoolEval> {
     let mut blocked_reason: Option<String> = None;
     let mut blocked_by_unknown = false;
-    let mut blocked_by_lanes = false;
     let mut plans: Vec<SlotPlan> = Vec::with_capacity(offer.quota_pools.len());
     let mut resets: Vec<(u64, String)> = Vec::new();
     // Lanes belong to the offer: read from the SAME read-only snapshot using the SAME
     // counting/busy predicate as admission (`cais`), never the pool total and never
     // mutating disk. A balance still belongs to the pool (per-pool `active_units` below).
     let offer_key = offer_key_of(offer);
-    let offer_busy = snapshot.is_offer_busy(&offer_key, offer.lanes);
-    let active_lanes = if offer_busy {
-        snapshot.offer_lane_count(&offer_key)
-    } else {
-        0
-    };
+    // Set when something blocks the offer and nobody said until when.
+    let mut reset_unsaid = false;
 
     for pool_id in &offer.quota_pools {
         let Some((_, pool_decl)) = catalog.pool_decl(pool_id) else {
@@ -753,21 +766,10 @@ fn evaluate_offer_pools(
                 blocked_reason = Some(reason);
             }
             PoolCapacity::Known { available, .. } => {
-                if let Some(o) = obs
-                    && let Some(r) = &o.resets_at
-                    && let Some(ep) = caio::time::parse_rfc3339(r)
-                {
-                    resets.push((ep, r.clone()));
-                }
-                if offer_busy {
-                    blocked_by_lanes = true;
-                    blocked_reason.get_or_insert_with(|| {
-                        format!(
-                            "offer {offer_key} busy: {active_lanes}/{} lanes in use (skipped, never queued)",
-                            offer.lanes
-                        )
-                    });
-                } else if available <= 0.0 {
+                // Only a pool that blocks has a reset worth waiting for.
+                let resets_at = obs.and_then(|o| o.resets_at.as_deref());
+                if available <= 0.0 {
+                    note_reset(resets_at, now_secs, &mut resets, &mut reset_unsaid);
                     blocked_reason
                         .get_or_insert_with(|| format!("pool {pool_id} exhausted (0 left)"));
                 } else {
@@ -783,6 +785,7 @@ fn evaluate_offer_pools(
                         )
                     });
                     if !allowed {
+                        note_reset(resets_at, now_secs, &mut resets, &mut reset_unsaid);
                         blocked_reason.get_or_insert_with(|| {
                             reason.clone().unwrap_or_else(|| {
                                 format!("pool {pool_id} blocked by protected reserve")
@@ -857,11 +860,7 @@ fn evaluate_offer_pools(
                     break;
                 }
                 Some((left, resets_at, pool_id)) if left <= floor.min_percent => {
-                    if let Some(r) = resets_at
-                        && let Some(ep) = caio::time::parse_rfc3339(r)
-                    {
-                        resets.push((ep, r.to_owned()));
-                    }
+                    note_reset(resets_at, now_secs, &mut resets, &mut reset_unsaid);
                     blocked_reason.get_or_insert_with(|| {
                         format!(
                             "offer {offer_key} blocked by {} floor on {pool_id}: {} meter {left}% is not above {}%",
@@ -873,6 +872,24 @@ fn evaluate_offer_pools(
             }
         }
     }
+
+    // Busy lanes are looked at last: a quota that is also used up keeps its reset time, and
+    // only an offer blocked by nothing else waits for a lane. Unknown capacity wins over both.
+    let mut blocked_by_lanes = false;
+    if !blocked_by_unknown && snapshot.is_offer_busy(&offer_key, offer.lanes) {
+        blocked_by_lanes = blocked_reason.is_none();
+        blocked_reason = Some(format!(
+            "offer {offer_key} busy: {}/{} lanes in use (skipped, never queued)",
+            snapshot.offer_lane_count(&offer_key),
+            offer.lanes
+        ));
+    }
+
+    // The offer is back when the last of its blocks is gone; unknown if one has no time.
+    let resets = match resets.into_iter().max_by_key(|(ep, _)| *ep) {
+        Some(last) if !blocked_by_unknown && !reset_unsaid => vec![last],
+        _ => Vec::new(),
+    };
 
     Ok(OfferPoolEval {
         plans,
@@ -899,9 +916,15 @@ pub fn match_target_offer(
 ) -> Result<MatchPlan> {
     let tier = order.tier.clone().unwrap_or_else(|| "eval".into());
     // The job names the account, so one that is off serves it too.
-    let Some(offer) = catalog.named_offers().into_iter().find(|o| {
-        o.account == account && o.model == model && access.is_none_or(|a| o.access_id == a)
-    }) else {
+    // Without a named access, one that can run comes before one that cannot.
+    let Some(offer) = catalog
+        .named_offers()
+        .into_iter()
+        .filter(|o| {
+            o.account == account && o.model == model && access.is_none_or(|a| o.access_id == a)
+        })
+        .min_by_key(|o| !o.runnable)
+    else {
         let reason = if catalog.is_model_disallowed(account, model) {
             format!("model {model} not allowed by models_allow on account {account}")
         } else {
@@ -924,7 +947,8 @@ pub fn match_target_offer(
         });
     };
 
-    if let Some(reason) = static_reject_reason(&offer, order, order.min_context_tokens) {
+    if let Some(reason) = static_reject_reason(&offer, order, order.tools, order.min_context_tokens)
+    {
         return Ok(MatchPlan {
             order: order.clone(),
             resolved_tier: tier.clone(),
@@ -1022,7 +1046,12 @@ pub fn offer_key_of(offer: &Offer) -> String {
     format!("{}/{}/{}", offer.account, offer.model, offer.access_id)
 }
 
-fn static_reject_reason(offer: &Offer, order: &Order, min_ctx: Option<u64>) -> Option<String> {
+fn static_reject_reason(
+    offer: &Offer,
+    order: &Order,
+    needs_tools: bool,
+    min_ctx: Option<u64>,
+) -> Option<String> {
     // Review-only is declared data (access/account `review_only`), never a hardcoded account:
     // never for builds, only reviewer orders (--not-maker).
     if offer.review_only && order.not_maker.is_none() {
@@ -1043,7 +1072,7 @@ fn static_reject_reason(offer: &Offer, order: &Order, min_ctx: Option<u64>) -> O
             offer.price_label, order.price_limit
         ));
     }
-    if order.tools && !offer.tools {
+    if needs_tools && !offer.tools {
         return Some("access path does not support tool use".into());
     }
     if let Some(min) = min_ctx {

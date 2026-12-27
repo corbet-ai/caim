@@ -30,13 +30,22 @@ impl MakerFamily {
     /// follow the model that made the work.
     pub fn of(name: &str) -> Self {
         let n = name.trim().to_ascii_lowercase();
-        if n.starts_with("muse-") || n.contains("claude") {
+        if n.starts_with("muse-")
+            || n.contains("claude")
+            || matches!(
+                n.as_str(),
+                "muse" | "anthropic" | "haiku" | "sonnet" | "opus"
+            )
+        {
             MakerFamily::Muse
         } else if n.starts_with("neon") {
             // Checked before `google`: the Neon pilot is served on the Google plan, so
             // its names carry both words and the maker is Neon.
             MakerFamily::Neon
-        } else if n.contains("google") || n == "agy" || n.starts_with("gemini-") {
+        } else if n.contains("google")
+            || matches!(n.as_str(), "agy" | "gemini")
+            || n.starts_with("gemini-")
+        {
             MakerFamily::Google
         } else if is_free_pool_name(&n) {
             MakerFamily::Free
@@ -182,6 +191,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn short_and_vendor_names_are_no_way_to_review_oneself() {
+        for builder in ["muse", "anthropic", "haiku", "Sonnet", "opus"] {
+            assert_eq!(MakerFamily::of(builder), MakerFamily::Muse, "{builder}");
+        }
+        assert_eq!(MakerFamily::of("gemini"), MakerFamily::Google);
     }
 
     #[test]

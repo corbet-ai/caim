@@ -10,7 +10,7 @@ use cai_m::{BriefVia, Catalog, Offer};
 
 /// The catalogue of `common`, its vendor file replaced: the access names the `agy` card and
 /// declares no command, and one model is one the card knows, the other not.
-fn card_catalogue(dated: &str) -> Vec<Offer> {
+fn card_catalogue(dated: &str, in_access: &str) -> Vec<Offer> {
     let tmp = tempfile::tempdir().unwrap();
     common::write_catalogue(tmp.path(), true, common::KIND);
     let (vendors, accounts, profiles) = common::dirs(tmp.path());
@@ -26,6 +26,7 @@ harness = "agy"
 path = "h"
 output = "agy-json"
 {dated}
+{in_access}
 [[models]]
 id = "gemini-4-neon-high"
 maker = "google"
@@ -50,7 +51,7 @@ access = ["acme-cli"]
 
 #[test]
 fn an_offer_runs_when_the_card_has_a_launch_for_its_model() {
-    let offers = card_catalogue("");
+    let offers = card_catalogue("", "");
     let of = |model: &str| offers.iter().find(|offer| offer.model == model).unwrap();
 
     let launched = of("gemini-4-neon-high");
@@ -71,7 +72,10 @@ fn an_offer_runs_when_the_card_has_a_launch_for_its_model() {
 #[test]
 fn files_that_date_their_facts_are_read() {
     let dated = "as_of = \"2026-12-22\"\nsource = \"agy models\"";
-    assert_eq!(card_catalogue(dated).len(), card_catalogue("").len());
+    assert_eq!(
+        card_catalogue(dated, "").len(),
+        card_catalogue("", "").len()
+    );
 
     let tmp = tempfile::tempdir().unwrap();
     common::write_catalogue(tmp.path(), false, common::KIND);
@@ -149,4 +153,13 @@ fn every_offer_left_to_a_harness_has_a_launch_in_its_card() {
     }
     assert!(left_to_a_card > 0, "no offer is left to a card any more");
     assert!(missing.is_empty(), "no launch in the card: {missing:?}");
+}
+
+#[test]
+fn an_endpoint_is_not_started_by_a_harness_card() {
+    let offers = card_catalogue("", "endpoint = \"http://127.0.0.1:8080\"");
+    assert!(!offers.is_empty());
+    for offer in offers {
+        assert!(!offer.runnable && offer.argv.is_empty(), "{offer:?}");
+    }
 }

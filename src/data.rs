@@ -832,7 +832,8 @@ fn card_launch<'c>(
     access: &Access,
     model: &str,
 ) -> Option<&'c CardLaunch> {
-    if !access.argv.is_empty() {
+    // An endpoint is reached directly, never through a harness command.
+    if !access.argv.is_empty() || !access.endpoint.is_empty() {
         return None;
     }
     let card = cards.iter().find(|card| card.harness == access.harness)?;
@@ -903,6 +904,8 @@ fn build_offer(
                 || acc.pools.len() == 1
         })
         .map(|pool| pool.lanes)
+        // 0 means no limit, so it must not win over a pool that has one.
+        .filter(|&lanes| lanes > 0)
         .min()
         .unwrap_or(0);
     let lanes = if access.lanes > 0 {
@@ -1023,7 +1026,14 @@ fn load_kinds(dir: &Path) -> Result<BTreeMap<String, KindProfile>> {
             continue;
         }
         let kp: KindProfile = read_file(&path)?;
-        out.insert(kp.kind.clone(), kp);
+        // `read_dir` has no order: of two profiles, which one counted would be chance.
+        if let Some(other) = out.insert(kp.kind.clone(), kp) {
+            bail!(
+                "kind {:?} has two profiles in {}",
+                other.kind,
+                dir.display()
+            );
+        }
     }
     Ok(out)
 }
