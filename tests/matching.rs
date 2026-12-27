@@ -132,3 +132,35 @@ fn kind_missing_from_vocab_is_rejected_at_load() {
     );
     assert!(msg.contains("not declared in p/kinds.toml"), "{msg}");
 }
+
+#[test]
+fn nothing_extra_rejects_credits_and_accepts_free_or_subscription() {
+    let dir = tempfile::tempdir().unwrap();
+    common::write_catalogue(dir.path(), true, KIND);
+    let (v, a, p) = dirs(dir.path());
+    let acct_path = a.join("acme-main.toml");
+    let base_acct = std::fs::read_to_string(&acct_path).unwrap();
+
+    for (form, expect_take) in [
+        ("credits", false),
+        ("metered", false),
+        ("free", true),
+        ("subscription", true),
+    ] {
+        std::fs::write(
+            &acct_path,
+            base_acct.replace("form = \"free\"", &format!("form = \"{form}\"")),
+        )
+        .unwrap();
+        let cat = Catalog::load(&v, &a, &p).unwrap();
+        let mut ord = order();
+        ord.price_limit = PriceLimit::NothingExtra;
+        let plan = match_order(&cat, &ord, &[], &ledger(&dir), common::NOW).unwrap();
+        assert_eq!(
+            matches!(plan.decision, Decision::Take { .. }),
+            expect_take,
+            "form={form}: {:?}",
+            plan.decision
+        );
+    }
+}

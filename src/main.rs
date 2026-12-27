@@ -57,7 +57,7 @@ enum Cmd {
         /// Confidentiality zone: public, private, or confidential.
         #[arg(long, value_parser = parse_zone, default_value = "public")]
         zone: Zone,
-        /// Price ceiling: free-only, included-only, any, or max:N (USD per Mtok).
+        /// Price ceiling: free-only, included-only, nothing-extra, any, or max:N (USD per Mtok).
         #[arg(long, value_parser = parse_price_limit, default_value = "any")]
         price_limit: PriceLimit,
         /// Optional RFC 3339 deadline (passed through untouched to matching).
@@ -124,7 +124,7 @@ fn parse_price_limit(raw: &str) -> Result<PriceLimit, String> {
         return Ok(PriceLimit::MaxUsdPerMtok(value));
     }
     serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|err| {
-        format!("invalid price limit {raw:?} (expected free-only|included-only|any|max:N): {err}")
+        format!("invalid price limit {raw:?} (expected free-only|included-only|nothing-extra|any|max:N): {err}")
     })
 }
 

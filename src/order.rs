@@ -135,6 +135,10 @@ impl fmt::Display for OrderType {
 pub enum PriceLimit {
     FreeOnly,
     IncludedOnly,
+    /// Only what costs nothing extra: free offers and offers paid by a plan
+    /// already (`Free` or `Subscription`). `Credits` and `Metered` never pass,
+    /// unlike [`PriceLimit::IncludedOnly`].
+    NothingExtra,
     MaxUsdPerMtok(f64),
     #[default]
     Any,
@@ -146,6 +150,7 @@ impl PriceLimit {
         match s.as_str() {
             "free" | "free-only" => Ok(PriceLimit::FreeOnly),
             "included" | "included-only" => Ok(PriceLimit::IncludedOnly),
+            "nothing-extra" => Ok(PriceLimit::NothingExtra),
             "any" => Ok(PriceLimit::Any),
             _ => {
                 if let Some(num) = s.strip_prefix("max:") {
@@ -156,7 +161,7 @@ impl PriceLimit {
                     Ok(PriceLimit::MaxUsdPerMtok(v))
                 } else {
                     bail!(
-                        "unknown price limit {raw:?} (expected free-only|included-only|any|max:N)"
+                        "unknown price limit {raw:?} (expected free-only|included-only|nothing-extra|any|max:N)"
                     )
                 }
             }
@@ -170,6 +175,9 @@ impl PriceLimit {
                 offer.form,
                 BillingForm::Free | BillingForm::Subscription | BillingForm::Credits
             ),
+            PriceLimit::NothingExtra => {
+                matches!(offer.form, BillingForm::Free | BillingForm::Subscription)
+            }
             PriceLimit::MaxUsdPerMtok(cap) => match offer.form {
                 BillingForm::Free | BillingForm::Subscription | BillingForm::Credits => true,
                 BillingForm::Metered => offer
@@ -187,6 +195,7 @@ impl fmt::Display for PriceLimit {
         match self {
             PriceLimit::FreeOnly => f.write_str("free-only"),
             PriceLimit::IncludedOnly => f.write_str("included-only"),
+            PriceLimit::NothingExtra => f.write_str("nothing-extra"),
             PriceLimit::MaxUsdPerMtok(v) => write!(f, "max:{v}"),
             PriceLimit::Any => f.write_str("any"),
         }
@@ -1664,6 +1673,28 @@ model = "sonnet"
                 .iter()
                 .all(|of| of.form == BillingForm::Free)
         );
+
+        // `nothing-extra` allows exactly Free and Subscription, never Credits/Metered.
+        // `IncludedOnly` would let Credits through, so it is not a substitute.
+        let mut ne_offer = cat
+            .derive_offers()
+            .into_iter()
+            .next()
+            .expect("repo data has offers");
+        ne_offer.form = BillingForm::Credits;
+        assert!(PriceLimit::IncludedOnly.allows(&ne_offer));
+        assert!(!PriceLimit::NothingExtra.allows(&ne_offer));
+        ne_offer.form = BillingForm::Metered;
+        assert!(!PriceLimit::NothingExtra.allows(&ne_offer));
+        ne_offer.form = BillingForm::Free;
+        assert!(PriceLimit::NothingExtra.allows(&ne_offer));
+        ne_offer.form = BillingForm::Subscription;
+        assert!(PriceLimit::NothingExtra.allows(&ne_offer));
+        assert_eq!(
+            PriceLimit::parse("nothing-extra").unwrap(),
+            PriceLimit::NothingExtra
+        );
+        assert_eq!(PriceLimit::NothingExtra.to_string(), "nothing-extra");
 
         let mut priv_o = base_order("agentic-coding");
         priv_o.zone = Zone::Private;
