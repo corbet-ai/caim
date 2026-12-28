@@ -13,13 +13,16 @@ use caio::{ObserverConfig, PoolTarget};
 use caiv::{load_vendors, read};
 use serde::{Deserialize, Serialize};
 
-use crate::kinds::{KindEntry, load_kinds_vocab};
+use crate::kinds::KindEntry;
 
 // The vendor files have one owner, caiv: its types and its loader.
 pub use caiv::{
     Access, AccessPath, BriefVia, Model, OfferFloor, Vendor, expand_argv_model_and_file,
     validate_argv_template,
 };
+
+// The profile files have one owner, caip: its types and its loader.
+pub use caip::{KindProfile, ProfileCandidate, ProfileOrder, TierProfile, TierSettings};
 
 /// Commercial form of an account (data field on `a/`, never a separate letter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -83,14 +86,6 @@ fn default_unit() -> String {
 
 fn default_max_age_secs() -> u64 {
     caio::DEFAULT_MAX_AGE_SECS
-}
-
-fn default_unmeasured() -> String {
-    "unmeasured".into()
-}
-
-fn default_declared_unmeasured() -> String {
-    "declared, unmeasured".into()
 }
 
 /// Seconds of a launch that neither the access nor a card limits.
@@ -192,70 +187,6 @@ pub struct Account {
     pub source: Option<String>,
 }
 
-/// Global declared account order (`p/order.toml`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProfileOrder {
-    #[serde(default = "default_declared_unmeasured")]
-    pub status: String,
-    pub account_order: Vec<String>,
-}
-
-/// Proven/declared settings for one `(kind, tier)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TierSettings {
-    #[serde(default)]
-    pub tools: Option<bool>,
-    #[serde(default)]
-    pub min_context_tokens: Option<u64>,
-    #[serde(default)]
-    pub effort: Option<String>,
-    #[serde(default)]
-    pub timeout_secs: Option<u64>,
-    #[serde(default = "default_unmeasured")]
-    pub status: String,
-}
-
-/// One candidate entry within a tier's declared order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProfileCandidate {
-    pub account: String,
-    pub model: String,
-    #[serde(default)]
-    pub access: Option<String>,
-    #[serde(default = "default_unmeasured")]
-    pub status: String,
-}
-
-/// One tier on a kind's ladder.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TierProfile {
-    pub id: String,
-    #[serde(default)]
-    pub label: String,
-    #[serde(default = "default_unmeasured")]
-    pub status: String,
-    pub settings: TierSettings,
-    #[serde(default)]
-    pub candidates: Vec<ProfileCandidate>,
-}
-
-/// Kind profile (`p/kinds/<kind>.toml`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KindProfile {
-    pub kind: String,
-    #[serde(default)]
-    pub description: String,
-    pub default_tier: String,
-    #[serde(default)]
-    pub tiers: Vec<TierProfile>,
-    /// Day the facts here were read, `YYYY-MM-DD`; kept for the owner of the format, unused here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub as_of: Option<String>,
-    /// Where they were read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-}
-
 /// Derived executable offer (computed at runtime, never stored).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Offer {
@@ -320,20 +251,13 @@ impl Catalog {
     pub fn load(v_dir: &Path, a_dir: &Path, p_dir: &Path) -> Result<Self> {
         let vendors = load_vendors(v_dir)?;
         let accounts = load_accounts(a_dir)?;
-        let order: ProfileOrder = read_file(&p_dir.join("order.toml"))?;
-        let kinds = load_kinds(&p_dir.join("kinds"))?;
-        let kinds_vocab_path = p_dir.join("kinds.toml");
-        let kinds_vocab = if kinds_vocab_path.exists() {
-            load_kinds_vocab(&kinds_vocab_path)?
-        } else {
-            Vec::new()
-        };
+        let profiles = caip::load_profiles(p_dir)?;
         let catalog = Self {
             vendors,
             accounts,
-            order,
-            kinds,
-            kinds_vocab,
+            order: profiles.order,
+            kinds: profiles.kinds,
+            kinds_vocab: profiles.kinds_vocab,
             cards: caih::embedded_cards()?,
         };
         catalog.validate()?;
@@ -359,13 +283,9 @@ impl Catalog {
             Ok(())
         };
 
-        // 1. Validate vendors (unique access ids, unique model ids, no {brief} in argv, floors).
+        // 1. Validate vendor floors against known kinds (caiv::load_vendors checks access/model uniqueness and references).
         for vendor in self.vendors.values() {
-            let mut access_ids = HashSet::new();
             for acc in &vendor.access {
-                if !access_ids.insert(acc.id.as_str()) {
-                    bail!("vendor {}: duplicate access id {:?}", vendor.name, acc.id);
-                }
                 for f in &acc.floors {
                     validate_floor(
                         &f.kind,
@@ -374,21 +294,7 @@ impl Catalog {
                     )?;
                 }
             }
-            let mut model_ids = HashSet::new();
             for m in &vendor.models {
-                if !model_ids.insert(m.id.as_str()) {
-                    bail!("vendor {}: duplicate model id {:?}", vendor.name, m.id);
-                }
-                for aid in &m.access {
-                    if !access_ids.contains(aid.as_str()) {
-                        bail!(
-                            "vendor {}: model {} references unknown access {:?}",
-                            vendor.name,
-                            m.id,
-                            aid
-                        );
-                    }
-                }
                 for f in &m.floors {
                     validate_floor(
                         &f.kind,
@@ -497,34 +403,18 @@ impl Catalog {
             }
         }
 
-        // 3. Validate p/order.toml (no duplicates, all accounts exist).
+        // 3. Cross-check p/order.toml accounts exist (caip validated self-contained rules).
         let mut rank: HashMap<&str, usize> = HashMap::new();
         for (i, acc) in self.order.account_order.iter().enumerate() {
             if !self.accounts.contains_key(acc) {
                 bail!("p/order.toml: unknown account {acc:?}");
             }
-            if rank.insert(acc.as_str(), i).is_some() {
-                bail!("p/order.toml: duplicate account {acc:?}");
-            }
+            rank.insert(acc.as_str(), i);
         }
 
-        // 4. Validate p/kinds/*.toml (and cross-check against p/kinds.toml when present).
+        // 4. Cross-check p/kinds/*.toml candidates against accounts, vendors, and account_order.
         for kp in self.kinds.values() {
-            if !vocab_ids.is_empty() && !vocab_ids.contains(kp.kind.as_str()) {
-                bail!(
-                    "p/kinds/{}.toml: kind {:?} is not declared in p/kinds.toml",
-                    kp.kind,
-                    kp.kind
-                );
-            }
-            if kp.tiers.is_empty() {
-                bail!("p/kinds/{}.toml: no tiers declared", kp.kind);
-            }
-            let mut tier_ids = HashSet::new();
             for tier in &kp.tiers {
-                if !tier_ids.insert(tier.id.as_str()) {
-                    bail!("p/kinds/{}.toml: duplicate tier {:?}", kp.kind, tier.id);
-                }
                 let mut prev_rank = 0usize;
                 for (idx, c) in tier.candidates.iter().enumerate() {
                     let Some(account) = self.accounts.get(&c.account) else {
@@ -575,13 +465,6 @@ impl Catalog {
                     }
                     prev_rank = r;
                 }
-            }
-            if !tier_ids.contains(kp.default_tier.as_str()) {
-                bail!(
-                    "p/kinds/{}.toml: default_tier {:?} not found in tiers",
-                    kp.kind,
-                    kp.default_tier
-                );
             }
         }
         Ok(())
@@ -990,7 +873,7 @@ fn build_offer(
 }
 
 /// Read one data file of another repository: see [`caiv::read`].
-pub(crate) fn read_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+fn read_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     read::parse(&text)
@@ -1014,26 +897,6 @@ fn load_accounts(dir: &Path) -> Result<BTreeMap<String, Account>> {
         let mut a: Account = read_file(&path)?;
         a.name = name.clone();
         out.insert(name, a);
-    }
-    Ok(out)
-}
-
-fn load_kinds(dir: &Path) -> Result<BTreeMap<String, KindProfile>> {
-    let mut out = BTreeMap::new();
-    for entry in std::fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))? {
-        let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-            continue;
-        }
-        let kp: KindProfile = read_file(&path)?;
-        // `read_dir` has no order: of two profiles, which one counted would be chance.
-        if let Some(other) = out.insert(kp.kind.clone(), kp) {
-            bail!(
-                "kind {:?} has two profiles in {}",
-                other.kind,
-                dir.display()
-            );
-        }
     }
     Ok(out)
 }

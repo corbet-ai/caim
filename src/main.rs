@@ -112,20 +112,7 @@ fn parse_zone(raw: &str) -> Result<Zone, String> {
 }
 
 fn parse_price_limit(raw: &str) -> Result<PriceLimit, String> {
-    if let Some(num) = raw.strip_prefix("max:") {
-        let value: f64 = num
-            .parse()
-            .map_err(|err| format!("invalid price limit {raw:?}: {err}"))?;
-        if !value.is_finite() || value < 0.0 {
-            return Err(format!(
-                "invalid price limit {raw:?}: expected non-negative finite number"
-            ));
-        }
-        return Ok(PriceLimit::MaxUsdPerMtok(value));
-    }
-    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|err| {
-        format!("invalid price limit {raw:?} (expected free-only|included-only|nothing-extra|any|max:N): {err}")
-    })
+    PriceLimit::parse(raw).map_err(|err| err.to_string())
 }
 
 fn parse_review_tier(raw: &str) -> Result<ReviewTier, String> {
