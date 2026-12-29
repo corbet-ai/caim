@@ -17,7 +17,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 caih = { git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "662181500d6b277462bde1a7d772204da3971be1", version = "0.1.0" }
 caio = { git = "https://git.corbet.ch/corbet-ai/caio.git", rev = "b1e21d357824762f3332a1304c66fa578491222f", version = "0.1.0" }
-caip = { git = "https://git.corbet.ch/corbet-ai/caip.git", rev = "5f1048ff4b20752d9eaee0cc0840557e2b510943", version = "0.1.0" }
+caip = { git = "https://git.corbet.ch/corbet-ai/caip.git", rev = "d4be642f33ee7dc394acb192b3579ab8b04c6e70", version = "0.1.0" }
 cais = { git = "https://git.corbet.ch/corbet-ai/cais.git", rev = "f00d3c1ec854fca4b4de8c8370e3f8956436fe98", version = "0.1.0" }
 caiv = { git = "https://git.corbet.ch/corbet-ai/caiv.git", rev = "d026405496fc9bc8e1f14e31a5d936d60f871295", version = "0.1.0", default-features = false }
 
