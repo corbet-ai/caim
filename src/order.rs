@@ -1149,6 +1149,11 @@ pub fn offer_key_of(offer: &Offer) -> String {
     format!("{}/{}/{}", offer.account, offer.model, offer.access_id)
 }
 
+/// What a model is taken to read at once where its sheet does not say: less than any model on
+/// offer, and enough for an ordinary order. Taken as "too little", one missing number would send
+/// every order past a free model, on to one that costs money.
+const ASSUMED_CONTEXT_TOKENS: u64 = 64_000;
+
 fn static_reject_reason(
     offer: &Offer,
     order: &Order,
@@ -1186,10 +1191,13 @@ fn static_reject_reason(
         return Some(format!("not known to read an input of kind {kind}"));
     }
     if let Some(min) = min_ctx {
-        match offer.context_tokens {
-            Some(have) if have >= min => {}
-            Some(have) => return Some(format!("context {have} < required {min}")),
-            None => return Some(format!("unknown context size < required {min}")),
+        let have = offer.context_tokens.unwrap_or(ASSUMED_CONTEXT_TOKENS);
+        if have < min {
+            let known = match offer.context_tokens {
+                Some(_) => "",
+                None => " (assumed, its sheet names none)",
+            };
+            return Some(format!("context {have}{known} < required {min}"));
         }
     }
     if let Some(not_maker) = &order.not_maker {

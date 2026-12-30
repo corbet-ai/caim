@@ -227,3 +227,19 @@ fn the_card_holds_the_launch_and_the_offer_shows_it() {
             .all(|offer| offer.runnable == (offer.access_id == "work"))
     );
 }
+
+#[test]
+fn a_model_without_a_size_in_its_sheet_takes_ordinary_orders_only() {
+    let mut fixture = fixture(false);
+    let vendor = fixture.catalog.vendors.values_mut().next().unwrap();
+    vendor.models[0].context_tokens = None;
+    vendor.models[1].context_tokens = Some(1_000_000);
+    let mut order = order();
+    order.min_context_tokens = Some(30_000);
+    assert_eq!(taken(&fixture.matched(&order)), ("blind", "ask"));
+    order.min_context_tokens = Some(65_000);
+    let plan = fixture.matched(&order);
+    assert_eq!(taken(&plan), ("sees", "ask"));
+    let skipped = &plan.skipped[0].reason;
+    assert!(skipped.contains("its sheet names none"), "{skipped}");
+}
