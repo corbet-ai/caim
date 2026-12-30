@@ -197,6 +197,9 @@ pub struct Offer {
     pub access_id: String,
     pub access_path: AccessPath,
     pub maker: String,
+    /// The model's name in the public lists, by which its price is found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed_as: Option<String>,
     pub possible_makers: Vec<String>,
     pub routed_maker: bool,
     pub form: BillingForm,
@@ -896,6 +899,7 @@ fn build_offer(
         access_id: access.id.clone(),
         access_path: access.path,
         maker: model.maker.clone(),
+        listed_as: model.listed_as.clone(),
         possible_makers: model.possible_makers.clone(),
         routed_maker: model.is_routed_maker(),
         form: acc.form,
