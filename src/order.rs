@@ -590,9 +590,9 @@ fn walk(
 
             // Evaluate EVERY pool on this offer (including shared pools) under fail-closed rules.
             // The snapshot is taken after the readings, for a reading may take long and others
-            // take slots meanwhile. It is ONE read-only view under `state.lock`: it never reaps
-            // dead holders, never changes `slots.json` or `observe-cache.json`, and gives BOTH
-            // lane counts and pool states by the same counting/busy code as admission.
+            // take slots meanwhile. It is ONE read-only view under `state.lock`: it never changes
+            // `slots.json` or `observe-cache.json`, and gives BOTH lane counts and pool states by
+            // the same counting/busy code as admission.
             let readings = site.readings(&offer.quota_pools)?;
             let obs_by_pool: HashMap<&str, &PoolObservation> =
                 readings.iter().map(|o| (o.pool.as_str(), o)).collect();
@@ -864,13 +864,6 @@ fn evaluate_offer_pools(
             continue;
         };
         let res_state = snapshot.pool_state(pool_id);
-        if !pool_decl.unmetered && res_state.has_dead_holder {
-            blocked_by_unknown = true;
-            blocked_reason = Some(format!(
-                "pool {pool_id} capacity unknown: unsettled reservation of dead holder"
-            ));
-            continue;
-        }
         let obs = obs_by_pool.get(pool_id.as_str()).copied();
         match evaluate_pool_capacity(pool_decl, obs, now_secs) {
             PoolCapacity::Unknown { reason } => {
@@ -2297,73 +2290,50 @@ model = "allowed-m"
     }
 
     #[test]
-    fn defect3_match_order_is_readonly_and_fails_closed_on_dead_holder_with_lanes() {
-        // Review-2 Defect 3: `match_order` must be strictly read-only (never reap dead
-        // reservations or mutate observe-cache.json / slots.json) and must fail closed
-        // (`NoEligible`) when a metered pool has an unsettled dead-holder reservation,
-        // even when the offer declares `lanes > 0`.
+    fn matching_writes_nothing_and_takes_off_what_a_dead_holder_left() {
         let cat = repo_catalog();
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
-        std::fs::create_dir_all(&state).unwrap();
         let ledger = Ledger::new(state.clone());
-
-        // Write a dead holder reservation directly into slots.json on metered pool
-        // `google-main/gemini-models` (used by `google-main`, which has `lanes = 4`).
-        let dead_slots = serde_json::json!({
-            "next_seq": 1,
-            "reservations": [{
-                "id": "res-dead-1",
-                "pool": "google-main/gemini-models",
-                "units": 1.0,
-                "holder": "dead-worker",
-                "pid": 99999999,
-                "proc_start_time": 1,
-                "acquired_at": TEST_NOW - 10,
-                "offer_key": "google-main/gemini-4-hydrogen-low/agy-cli",
-                "lane_index": 0,
-                "order_id": "o-dead",
-                "attempt": 1
-            }]
-        });
-        let slots_path = state.join("slots.json");
-        let slots_before = serde_json::to_string_pretty(&dead_slots).unwrap();
-        std::fs::write(&slots_path, &slots_before).unwrap();
+        let pool = "google-main/gemini-models";
+        let obs = vec![fresh_obs(pool, 90.0, None)];
+        ledger.publish_observations(&obs).unwrap();
+        let files = ["slots.json", "observe-cache.json"].map(|name| state.join(name));
+        let read = || {
+            files
+                .each_ref()
+                .map(|f| std::fs::read_to_string(f).unwrap())
+        };
 
         let mut o = base_order("agentic-coding");
         o.zone = Zone::Private;
         o.tier = Some("fast".into());
         o.order_type = OrderType::ThisTierWait;
-        let obs = vec![fresh_obs("google-main/gemini-models", 90.0, None)];
-        let plan = match_order(&cat, &o, &obs, &ledger, TEST_NOW).unwrap();
-
-        assert!(
-            plan.chosen_offer.is_none(),
-            "dead holder on metered pool must fail closed, got {:?}",
-            plan.chosen_offer
-        );
-        assert!(
-            matches!(plan.decision, Decision::NoEligible { .. }),
-            "expected NoEligible on unsettled dead holder, got {:?}",
-            plan.decision
-        );
-        assert!(
-            plan.skipped
-                .iter()
-                .any(|s| s.reason.contains("unsettled reservation of dead holder")),
-            "expected dead-holder skip reason, got {:?}",
-            plan.skipped
-        );
-        // Strict read-only check: slots.json untouched and observe-cache.json not created.
-        assert_eq!(
-            std::fs::read_to_string(&slots_path).unwrap(),
-            slots_before,
-            "read-only match_order mutated slots.json!"
-        );
-        assert!(
-            !state.join("observe-cache.json").exists(),
-            "read-only match_order created/mutated observe-cache.json!"
-        );
+        let free = 90.0 - cat.pool_decl(pool).unwrap().1.protected_reserve;
+        for (units, fits) in [(free - o.units, true), (free, false)] {
+            // The slot of a process that is gone. It drew from the plan, and nobody knows how much.
+            let slots = serde_json::json!({
+                "next_seq": 1,
+                "reservations": [{
+                    "id": "res-dead-1",
+                    "pool": pool,
+                    "units": units,
+                    "holder": "dead-worker",
+                    "pid": 99999999,
+                    "proc_start_time": 1,
+                    "acquired_at": TEST_NOW - 10,
+                    "offer_key": "google-main/gemini-4-hydrogen-low/agy-cli",
+                    "lane_index": 0,
+                    "order_id": "o-dead",
+                    "attempt": 1
+                }]
+            });
+            std::fs::write(&files[0], slots.to_string()).unwrap();
+            let before = read();
+            let plan = match_order(&cat, &o, &obs, &ledger, TEST_NOW).unwrap();
+            assert_eq!(plan.chosen_offer.is_some(), fits, "{units}: {plan:?}");
+            assert_eq!(read(), before);
+        }
     }
 
     #[test]
