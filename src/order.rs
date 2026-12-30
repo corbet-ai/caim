@@ -1,7 +1,7 @@
 //! Root order contract and matching (`m`) without ranking logic.
 //!
 //! Matching strictly follows the declared tier ladder and declared candidate order in
-//! `p/kinds/<kind>.toml`. Smart ranking/optimisation belongs outside `cai`.
+//! `kinds/<kind>.toml`. Smart ranking/optimisation belongs outside `cai`.
 //!
 //! Fail-closed rules:
 //! - Every pool on an offer (including shared pools) must be checked and reserved.
@@ -439,7 +439,7 @@ fn walk(
     until: Until,
 ) -> Result<MatchPlan> {
     let Some(kp) = catalog.kinds.get(&order.kind) else {
-        bail!("unknown kind {:?}", order.kind);
+        bail!("{}", catalog.unserved(&order.kind));
     };
     let req_tier_id = order.tier.as_deref().unwrap_or(&kp.default_tier);
     let Some(req_idx) = kp.tiers.iter().position(|t| t.id == req_tier_id) else {
@@ -2049,9 +2049,9 @@ protected_reserve = 10.0
         )
         .unwrap();
         std::fs::write(
-            p.join("rote.toml"),
+            p.join("act.toml"),
             r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -2070,14 +2070,14 @@ model = "m-unmatched"
         .unwrap();
 
         let cat = Catalog::load(&v, &a, &dir.path().join("p")).unwrap();
-        let fast_offers = cat.offers_for_profile(Some("rote"), Some("fast")).unwrap();
+        let fast_offers = cat.offers_for_profile(Some("act"), Some("fast")).unwrap();
         assert_eq!(
             fast_offers[0].quota_pools,
             vec!["member/local-g1".to_string(), "shared/global".to_string()]
         );
 
         let ledger = Ledger::new(dir.path().join("state"));
-        let mut ord = base_order("rote");
+        let mut ord = base_order("act");
         ord.tier = Some("fast".into());
         ord.order_type = OrderType::ThisTierWait;
 
@@ -2121,7 +2121,7 @@ shared_with = ["member"]
         )
         .unwrap();
         let cat2 = Catalog::load(&v, &a, &dir.path().join("p")).unwrap();
-        let mut ord_unmatched = base_order("rote");
+        let mut ord_unmatched = base_order("act");
         ord_unmatched.tier = Some("unmatched".into());
         ord_unmatched.order_type = OrderType::ThisTierWait;
         let plan_unmatched =
@@ -2189,9 +2189,9 @@ unmetered = true
         )
         .unwrap();
         std::fs::write(
-            p.join("rote.toml"),
+            p.join("act.toml"),
             r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -2213,13 +2213,13 @@ model = "allowed-m"
         .unwrap();
 
         let cat = Catalog::load(&v, &a, &dir.path().join("p")).unwrap();
-        let fast = cat.offers_for_profile(Some("rote"), Some("fast")).unwrap();
+        let fast = cat.offers_for_profile(Some("act"), Some("fast")).unwrap();
         assert_eq!(fast.len(), 1);
         assert_eq!(fast[0].model, "allowed-m");
 
         // Matching must skip `blocked-m` and select `allowed-m`.
         let ledger = Ledger::new(dir.path().join("state"));
-        let plan = match_order(&cat, &base_order("rote"), &[], &ledger, TEST_NOW).unwrap();
+        let plan = match_order(&cat, &base_order("act"), &[], &ledger, TEST_NOW).unwrap();
         assert_eq!(plan.chosen_offer.as_ref().unwrap().model, "allowed-m");
         assert!(
             plan.skipped
@@ -2360,9 +2360,9 @@ model = "allowed-m"
         )
         .unwrap();
         std::fs::write(
-            p.join("pilot.toml"),
+            p.join("act.toml"),
             r#"
-kind = "pilot"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -2412,7 +2412,7 @@ model = "gemini-4-neon"
 
         // Pool 1 (`google-pilot/plan`) is KNOWN, pool 2 (`google-main/gemini-models`) is UNKNOWN,
         // and all 4 lanes of the offer are busy.
-        let mut o = base_order("pilot");
+        let mut o = base_order("act");
         o.order_type = OrderType::ThisTierWait;
         let obs = vec![fresh_obs("google-pilot/plan", 90.0, None)];
         let plan = match_order(&cat, &o, &obs, &ledger, TEST_NOW).unwrap();
@@ -2478,9 +2478,9 @@ unmetered = true
         )
         .unwrap();
         std::fs::write(
-            p.join("rote.toml"),
+            p.join("act.toml"),
             r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -2521,7 +2521,7 @@ model = "m-std"
         assert!(matches!(res, cais::TakeOutcome::Granted(_)));
 
         // wait -> Decision::Wait (no reset cap)
-        let mut o_wait = base_order("rote");
+        let mut o_wait = base_order("act");
         o_wait.tier = Some("fast".into());
         o_wait.order_type = OrderType::ThisTierWait;
         let p_wait = match_order(&cat, &o_wait, &[], &ledger, TEST_NOW).unwrap();
@@ -2538,7 +2538,7 @@ model = "m-std"
         );
 
         // now -> skips busy offer and takes next available tier
-        let mut o_now = base_order("rote");
+        let mut o_now = base_order("act");
         o_now.tier = Some("fast".into());
         o_now.order_type = OrderType::NowAnyTier;
         let p_now = match_order(&cat, &o_now, &[], &ledger, TEST_NOW).unwrap();
@@ -2556,7 +2556,7 @@ model = "m-std"
         );
 
         // upgrade -> steps up at once to standard
-        let mut o_upg = base_order("rote");
+        let mut o_upg = base_order("act");
         o_upg.tier = Some("fast".into());
         o_upg.order_type = OrderType::DeadlineThenUpgrade;
         let p_upg = match_order(&cat, &o_upg, &[], &ledger, TEST_NOW).unwrap();

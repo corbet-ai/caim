@@ -120,18 +120,17 @@ fn stale_observation_yields_no_take() {
 }
 
 #[test]
-fn kind_missing_from_vocab_is_rejected_at_load() {
+fn a_profile_for_a_kind_nobody_knows_is_rejected_at_load() {
     let dir = tempfile::tempdir().unwrap();
-    // Vocabulary declares a different kind id than the profile file.
     common::write_catalogue(dir.path(), true, "unrelated-kind");
     let (v, a, p) = dirs(dir.path());
     let err = Catalog::load(&v, &a, &p).unwrap_err();
     let msg = format!("{err:#}");
     assert!(
-        msg.contains(KIND),
+        msg.contains("unrelated-kind"),
         "error must name the offending kind: {msg}"
     );
-    assert!(msg.contains("not declared in p/kinds.toml"), "{msg}");
+    assert!(msg.contains("not among the kinds of work"), "{msg}");
 }
 
 #[test]

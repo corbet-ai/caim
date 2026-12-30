@@ -1,4 +1,4 @@
-//! Loaders and cross-validation for `v/` (vendors), `a/` (accounts), and `p/` (profiles), plus
+//! Loaders and cross-validation for vendors, accounts and profiles, plus
 //! dynamic derivation of executable offers. The files belong to other repositories: they are
 //! read with `caiv`'s reader, which passes over an added field and refuses one about zones,
 //! prices or rights.
@@ -24,7 +24,7 @@ pub use caiv::{
 // The profile files have one owner, caip: its types and its loader.
 pub use caip::{KindProfile, ProfileCandidate, ProfileOrder, TierProfile, TierSettings};
 
-/// Commercial form of an account (data field on `a/`, never a separate letter).
+/// Commercial form of an account (a field of its file, never a separate letter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BillingForm {
@@ -105,7 +105,7 @@ pub struct AccountFloor {
     pub models: Vec<String>,
 }
 
-/// One quota pool declared on an account (`a/<account>.toml`).
+/// One quota pool declared on an account (`accounts/<account>.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PoolDecl {
     pub id: String,
@@ -149,7 +149,7 @@ pub struct Off {
     pub reason: String,
 }
 
-/// Account and entitlement declaration (`a/<account>.toml`).
+/// Account and entitlement declaration (`accounts/<account>.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Account {
     #[serde(skip)]
@@ -240,7 +240,7 @@ pub struct Offer {
     pub status: Option<String>,
 }
 
-/// Loaded and cross-validated `v/`, `a/`, and `p/` catalog.
+/// Vendors, accounts and profiles, loaded and checked against each other.
 #[derive(Debug, Clone)]
 pub struct Catalog {
     pub vendors: BTreeMap<String, Vendor>,
@@ -263,9 +263,20 @@ impl Catalog {
 
     /// Load and cross-validate `v_dir`, `a_dir`, and `p_dir`.
     pub fn load(v_dir: &Path, a_dir: &Path, p_dir: &Path) -> Result<Self> {
-        let vendors = load_vendors(v_dir)?;
-        let accounts = load_accounts(a_dir)?;
-        let profiles = caip::load_profiles(p_dir)?;
+        Self::declared(Some(v_dir), Some(a_dir), Some(p_dir))
+    }
+
+    /// The catalogue of the folders that are named. Without one of its own it holds what is the
+    /// same for everybody, the built-in vendors and kinds of work, and no account and no
+    /// candidate: whose those are nobody can know but the one who has them.
+    pub fn declared(
+        vendors: Option<&Path>,
+        accounts: Option<&Path>,
+        profiles: Option<&Path>,
+    ) -> Result<Self> {
+        let vendors = vendors.map_or_else(caiv::built_in_vendors, load_vendors)?;
+        let accounts = accounts.map_or_else(|| Ok(BTreeMap::new()), load_accounts)?;
+        let profiles = profiles.map_or_else(caip::Profiles::undeclared, caip::load_profiles)?;
         let catalog = Self {
             vendors,
             accounts,
@@ -287,12 +298,8 @@ impl Catalog {
             if !min_percent.is_finite() || !(0.0..=100.0).contains(&min_percent) {
                 bail!("{ctx}: floor min_percent {min_percent} must be finite in 0..=100");
             }
-            if kind != "*"
-                && !vocab_ids.is_empty()
-                && !vocab_ids.contains(kind)
-                && !self.kinds.contains_key(kind)
-            {
-                bail!("{ctx}: floor kind {kind:?} not declared in p/kinds.toml or p/kinds/");
+            if kind != "*" && !vocab_ids.contains(kind) && !self.kinds.contains_key(kind) {
+                bail!("{ctx}: floor kind {kind:?} is not among the kinds of work");
             }
             Ok(())
         };
@@ -417,23 +424,23 @@ impl Catalog {
             }
         }
 
-        // 3. Cross-check p/order.toml accounts exist (caip validated self-contained rules).
+        // 3. Cross-check order.toml: its accounts exist (caip validated self-contained rules).
         let mut rank: HashMap<&str, usize> = HashMap::new();
         for (i, acc) in self.order.account_order.iter().enumerate() {
             if !self.accounts.contains_key(acc) {
-                bail!("p/order.toml: unknown account {acc:?}");
+                bail!("order.toml: unknown account {acc:?}");
             }
             rank.insert(acc.as_str(), i);
         }
 
-        // 4. Cross-check p/kinds/*.toml candidates against accounts, vendors, and account_order.
+        // 4. Cross-check the candidates of kinds/*.toml against accounts, vendors, and account_order.
         for kp in self.kinds.values() {
             for tier in &kp.tiers {
                 let mut prev_rank = 0usize;
                 for (idx, c) in tier.candidates.iter().enumerate() {
                     let Some(account) = self.accounts.get(&c.account) else {
                         bail!(
-                            "p/kinds/{}.toml tier {} candidate {idx}: unknown account {:?}",
+                            "kinds/{}.toml tier {} candidate {idx}: unknown account {:?}",
                             kp.kind,
                             tier.id,
                             c.account
@@ -442,7 +449,7 @@ impl Catalog {
                     let vendor = &self.vendors[&account.vendor];
                     let Some(model) = vendor.models.iter().find(|m| m.id == c.model) else {
                         bail!(
-                            "p/kinds/{}.toml tier {} candidate {idx}: unknown model {:?} on account {:?}",
+                            "kinds/{}.toml tier {} candidate {idx}: unknown model {:?} on account {:?}",
                             kp.kind,
                             tier.id,
                             c.model,
@@ -453,7 +460,7 @@ impl Catalog {
                         && !model.access.iter().any(|a| a == aid)
                     {
                         bail!(
-                            "p/kinds/{}.toml tier {} candidate {idx}: model {} does not support access {:?}",
+                            "kinds/{}.toml tier {} candidate {idx}: model {} does not support access {:?}",
                             kp.kind,
                             tier.id,
                             model.id,
@@ -462,7 +469,7 @@ impl Catalog {
                     }
                     let Some(&r) = rank.get(c.account.as_str()) else {
                         bail!(
-                            "p/kinds/{}.toml tier {} candidate {idx}: account {:?} not in p/order.toml",
+                            "kinds/{}.toml tier {} candidate {idx}: account {:?} not in order.toml",
                             kp.kind,
                             tier.id,
                             c.account
@@ -470,7 +477,7 @@ impl Catalog {
                     };
                     if r < prev_rank {
                         bail!(
-                            "p/kinds/{}.toml tier {} candidate {idx} ({}/{}): violates account_order",
+                            "kinds/{}.toml tier {} candidate {idx} ({}/{}): violates account_order",
                             kp.kind,
                             tier.id,
                             c.account,
@@ -482,6 +489,22 @@ impl Catalog {
             }
         }
         Ok(())
+    }
+
+    /// Why no order of this kind can be served: nobody knows the word, or nobody is declared for
+    /// the work.
+    pub fn unserved(&self, kind: &str) -> String {
+        let what = if self.kinds_vocab.iter().any(|k| k.id == kind) {
+            "nothing is offered yet for kind"
+        } else {
+            "unknown kind"
+        };
+        let served: Vec<&str> = self.kinds.keys().map(String::as_str).collect();
+        if served.is_empty() {
+            return format!("{what} {kind:?}; no profile says who does which kind of work");
+        }
+        let served = served.join(", ");
+        format!("{what} {kind:?}; there are offers for {served}")
     }
 
     /// Build `PoolTarget`s for `caio::observe_all` in declared `account_order`.
@@ -636,7 +659,7 @@ impl Catalog {
             return Ok(out);
         };
         let Some(kp) = self.kinds.get(kind_name) else {
-            bail!("unknown kind {kind_name:?}");
+            bail!("{}", self.unserved(kind_name));
         };
         let mut out = Vec::new();
         for tp in &kp.tiers {

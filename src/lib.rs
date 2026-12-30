@@ -1,4 +1,4 @@
-//! `cai-m`: matching over vendors (`v/`), accounts (`a/`), and profiles (`p/`).
+//! `cai-m`: matching over vendors, accounts and profiles.
 //!
 //! An offer (`model x vendor x account x access_path x quota_pools x price x zones`) is always
 //! derived at runtime, never stored. Matching walks the declared tier ladder and candidate order

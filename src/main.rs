@@ -10,19 +10,19 @@ use cais::{Ledger, default_state_dir, now_secs};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
-/// Read-only matching CLI over declared vendor (`v/`), account (`a/`), and profile (`p/`) data.
+/// Read-only matching over declared vendors, accounts and profiles.
 #[derive(Parser)]
 #[command(name = "caim", version)]
 struct Cli {
-    /// Directory of vendor declarations (`v/`).
-    #[arg(long, global = true, default_value = "v")]
-    vendors: PathBuf,
-    /// Directory of account declarations (`a/`).
-    #[arg(long, global = true, default_value = "a")]
-    accounts: PathBuf,
-    /// Directory of profile declarations (`p/`).
-    #[arg(long, global = true, default_value = "p")]
-    profiles: PathBuf,
+    /// Folder of vendor declarations, instead of the built-in ones.
+    #[arg(long, global = true, value_name = "DIR")]
+    vendors: Option<PathBuf>,
+    /// Folder of account declarations; without it there is no account.
+    #[arg(long, global = true, value_name = "DIR")]
+    accounts: Option<PathBuf>,
+    /// Folder of profiles; without it nobody is declared for any kind of work.
+    #[arg(long, global = true, value_name = "DIR")]
+    profiles: Option<PathBuf>,
     /// Emit JSON output.
     #[arg(long, global = true)]
     json: bool,
@@ -193,7 +193,11 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         command => {
-            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
+            let cat = Catalog::declared(
+                cli.vendors.as_deref(),
+                cli.accounts.as_deref(),
+                cli.profiles.as_deref(),
+            )?;
             run_catalog(&cat, command, cli.json)?;
         }
     }

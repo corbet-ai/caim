@@ -2,7 +2,7 @@
 //!
 //! Writes a minimal `v/` + `a/` + `p/` tree into a tempdir: one vendor with one
 //! access and one model, one free account with one pool, one kind with one tier
-//! and one candidate, and the kind in the `p/kinds.toml` vocabulary. Field
+//! and one candidate, and one further kind of work in `p/kinds.toml`. Field
 //! names follow the `deny_unknown_fields` types in `src/data.rs` / `src/kinds.rs`.
 
 use std::path::Path;
@@ -16,9 +16,9 @@ pub const MODEL: &str = "acme-1";
 pub const POOL: &str = "acme-main/plan";
 
 /// Write the minimal catalogue under `root` (`v/`, `a/`, `p/`).
-/// `unmetered` selects the pool form; `vocab_kind` is the id written to
-/// `p/kinds.toml` (pass a different id to exercise load-time rejection).
-pub fn write_catalogue(root: &Path, unmetered: bool, vocab_kind: &str) {
+/// `unmetered` selects the pool form; `kind` is the work the candidate is
+/// declared for (a word nobody knows is refused when the catalogue is loaded).
+pub fn write_catalogue(root: &Path, unmetered: bool, kind: &str) {
     let (v, a, p_kinds) = (root.join("v"), root.join("a"), root.join("p/kinds"));
     for d in [&v, &a, &p_kinds] {
         std::fs::create_dir_all(d).unwrap();
@@ -68,9 +68,10 @@ unmetered = {unmetered}
     )
     .unwrap();
     std::fs::write(
-        p_kinds.join("planning.toml"),
-        r#"
-kind = "planning"
+        p_kinds.join(format!("{kind}.toml")),
+        format!(
+            r#"
+kind = "{kind}"
 default_tier = "standard"
 [[tiers]]
 id = "standard"
@@ -80,22 +81,22 @@ tools = true
 account = "acme-main"
 model = "acme-1"
 access = "acme-cli"
-"#,
+"#
+        ),
     )
     .unwrap();
     std::fs::write(
         root.join("p/kinds.toml"),
-        format!(
-            r#"
+        r#"
 [[kind]]
-id = "{vocab_kind}"
-label = "Planning"
+id = "acme-work"
+label = "Work of Acme"
 shape = "generate"
 modalities_in = ["text"]
 modalities_out = ["text"]
-origin = "huggingface"
-"#
-        ),
+origin = "ours"
+why = "A kind of work of one's own."
+"#,
     )
     .unwrap();
 }

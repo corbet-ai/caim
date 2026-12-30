@@ -380,7 +380,7 @@ fn check_rejects_missing_vocab_kind_and_invalid_deadline_errors() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains(KIND),
+        stderr.contains("unrelated-kind"),
         "stderr must name offending kind: {stderr}"
     );
 

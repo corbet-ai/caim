@@ -12,7 +12,7 @@ use cai_m::{
     Catalog, Decision, Order, OrderType, PriceLimit, Zone, match_order, match_target_offer,
 };
 use cais::Ledger;
-use common::{ACCOUNT, KIND, MODEL, dirs};
+use common::{ACCESS, ACCOUNT, KIND, MODEL, dirs};
 
 fn catalogue(edit: impl FnOnce(&Path)) -> (tempfile::TempDir, anyhow::Result<Catalog>) {
     let dir = tempfile::tempdir().unwrap();
@@ -21,6 +21,30 @@ fn catalogue(edit: impl FnOnce(&Path)) -> (tempfile::TempDir, anyhow::Result<Cat
     let (v, a, p) = dirs(dir.path());
     let catalog = Catalog::load(&v, &a, &p);
     (dir, catalog)
+}
+
+/// The vendors and the kinds of work are the same for everybody; who has an account is not.
+#[test]
+fn a_catalogue_without_folders_holds_what_is_built_in_and_offers_nothing() {
+    let catalog = Catalog::declared(None, None, None).unwrap();
+    assert!(!catalog.vendors.is_empty() && !catalog.kinds_vocab.is_empty());
+    assert!(catalog.accounts.is_empty() && catalog.kinds.is_empty());
+    assert!(catalog.derive_offers().is_empty());
+
+    // An account of one's own at a built-in vendor is enough for an offer.
+    let dir = tempfile::tempdir().unwrap();
+    common::write_catalogue(dir.path(), true, KIND);
+    let (_, accounts, _) = dirs(dir.path());
+    let file = accounts.join("acme-main.toml");
+    let (vendor, sheet) = catalog.vendors.first_key_value().unwrap();
+    let mine = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("vendor = \"acme\"", &format!("vendor = {vendor:?}"))
+        .replace(ACCESS, &sheet.models[0].access[0]);
+    std::fs::write(&file, mine).unwrap();
+    let catalog = Catalog::declared(None, Some(&accounts), None).unwrap();
+    let offers = catalog.derive_offers();
+    assert!(!offers.is_empty() && offers.iter().all(|o| o.account == ACCOUNT));
 }
 
 /// Put `line` above the first table of a file, or with `after` below its last.
