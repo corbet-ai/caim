@@ -91,8 +91,8 @@ dependencies = [
 
 [[package]]
 name = "caih"
-version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caih.git?rev=42dcfb3f78bbd83e4e2cdebed8d2bdcdb656e94b#42dcfb3f78bbd83e4e2cdebed8d2bdcdb656e94b"
+version = "0.2.0"
+source = "git+https://git.corbet.ch/corbet-ai/caih.git?rev=1c73fa971358a054318877ad1a796ce348075f28#1c73fa971358a054318877ad1a796ce348075f28"
 dependencies = [
  "anyhow",
  "cfrgl",
@@ -106,7 +106,7 @@ dependencies = [
 [[package]]
 name = "caio"
 version = "0.3.0"
-source = "git+https://git.corbet.ch/corbet-ai/caio.git?rev=9a1cc9a532cd7c9fea1ea08359f7f8d789bacf23#9a1cc9a532cd7c9fea1ea08359f7f8d789bacf23"
+source = "git+https://git.corbet.ch/corbet-ai/caio.git?rev=260cda9a4824c63501774a145c0b4995da70433b#260cda9a4824c63501774a145c0b4995da70433b"
 dependencies = [
  "anyhow",
  "caih",
@@ -119,7 +119,7 @@ dependencies = [
 [[package]]
 name = "caip"
 version = "0.2.1"
-source = "git+https://git.corbet.ch/corbet-ai/caip.git?rev=11ba58f0ed57b1273f6ab5c74cf76ed2565f3a98#11ba58f0ed57b1273f6ab5c74cf76ed2565f3a98"
+source = "git+https://git.corbet.ch/corbet-ai/caip.git?rev=56bcd3575d7936658616be1f6bf4e7cb85759cf1#56bcd3575d7936658616be1f6bf4e7cb85759cf1"
 dependencies = [
  "anyhow",
  "caiv",
@@ -133,7 +133,7 @@ dependencies = [
 [[package]]
 name = "cais"
 version = "0.3.0"
-source = "git+https://git.corbet.ch/corbet-ai/cais.git?rev=a932721a1ec4fbe986a6fcb3c39eae49069363d9#a932721a1ec4fbe986a6fcb3c39eae49069363d9"
+source = "git+https://git.corbet.ch/corbet-ai/cais.git?rev=de2bd11e2375eace26ba8ea015e1a5a5418ab0ea#de2bd11e2375eace26ba8ea015e1a5a5418ab0ea"
 dependencies = [
  "anyhow",
  "caih",
@@ -146,7 +146,7 @@ dependencies = [
 [[package]]
 name = "caiv"
 version = "0.3.1"
-source = "git+https://git.corbet.ch/corbet-ai/caiv.git?rev=65329911b80544e0be4bbfaa6f7082cc3d022b2a#65329911b80544e0be4bbfaa6f7082cc3d022b2a"
+source = "git+https://git.corbet.ch/corbet-ai/caiv.git?rev=7381654957b63ea3d33b3d5048ab00d358606552#7381654957b63ea3d33b3d5048ab00d358606552"
 dependencies = [
  "anyhow",
  "caio",
