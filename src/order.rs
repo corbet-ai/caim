@@ -1007,7 +1007,7 @@ fn evaluate_offer_pools(
 
 /// Match a single target `(account, model, optional access)` offer under the exact same
 /// fail-closed eligibility, zone, multi-pool, observation-age, and protected-reserve rules as
-/// [`match_order`]. Used by `cai eval` so evaluation follows the same admission path as `cai run`.
+/// [`match_order`]. Used by `cai test run`, so that a test is admitted the same way as a `cai job`.
 #[allow(clippy::too_many_arguments)]
 pub fn match_target_offer(
     catalog: &Catalog,

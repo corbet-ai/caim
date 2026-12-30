@@ -16,10 +16,10 @@ clap = { version = "4.6.10", features = ["derive"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 caih = { git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "42dcfb3f78bbd83e4e2cdebed8d2bdcdb656e94b", version = "0.1.0" }
-caio = { git = "https://git.corbet.ch/corbet-ai/caio.git", rev = "f0177eedf71a9609150722d8ab556a0c1fb988dd", version = "0.2.0" }
-caip = { git = "https://git.corbet.ch/corbet-ai/caip.git", rev = "96d99277c62264dbfd8ca70f4176e658d6ace913", version = "0.2.1" }
-cais = { git = "https://git.corbet.ch/corbet-ai/cais.git", rev = "ac6c72f2032116299cfbca9ed6771565f1c667fc", version = "0.2.0" }
-caiv = { git = "https://git.corbet.ch/corbet-ai/caiv.git", rev = "1530b827e52652cc49b1433b13efdae848e21b2e", version = "0.3.1", default-features = false }
+caio = { git = "https://git.corbet.ch/corbet-ai/caio.git", rev = "9a1cc9a532cd7c9fea1ea08359f7f8d789bacf23", version = "0.3.0" }
+caip = { git = "https://git.corbet.ch/corbet-ai/caip.git", rev = "11ba58f0ed57b1273f6ab5c74cf76ed2565f3a98", version = "0.2.1" }
+cais = { git = "https://git.corbet.ch/corbet-ai/cais.git", rev = "a932721a1ec4fbe986a6fcb3c39eae49069363d9", version = "0.3.0" }
+caiv = { git = "https://git.corbet.ch/corbet-ai/caiv.git", rev = "65329911b80544e0be4bbfaa6f7082cc3d022b2a", version = "0.3.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3.27.0"
