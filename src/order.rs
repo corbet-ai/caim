@@ -299,6 +299,44 @@ pub struct MatchPlan {
     pub planned_slots: Vec<SlotPlan>,
 }
 
+/// What the matcher asks of the place it matches for, one candidate after the other.
+///
+/// The declarations say what may be used. Whether it can be used *here* (is the launcher
+/// installed, does the cage know the harness) and what is left of a quota is known to the caller
+/// only, and finding out may take long: a plan's own quota command was measured at twenty seconds
+/// on a busy machine. So the matcher asks when it comes to a candidate, and never earlier.
+pub trait Site {
+    /// Why `offer` cannot be used here, if it cannot. Asked once everything declared speaks for
+    /// the offer, and before its quota is read.
+    fn refuses(&mut self, offer: &Offer) -> Option<String> {
+        let _ = offer;
+        None
+    }
+
+    /// The newest reading of each of `pools`, as far as there is one. A pool without a reading
+    /// has an unknown capacity, and its offers are passed over.
+    fn readings(&mut self, pools: &[String]) -> Result<Vec<PoolObservation>>;
+}
+
+/// The readings a caller took beforehand; nothing is refused.
+struct Given<'o>(&'o [PoolObservation]);
+
+impl Site for Given<'_> {
+    fn readings(&mut self, pools: &[String]) -> Result<Vec<PoolObservation>> {
+        let wanted = |o: &&PoolObservation| pools.contains(&o.pool);
+        Ok(self.0.iter().filter(wanted).cloned().collect())
+    }
+}
+
+/// How far the matcher walks down the candidates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Until {
+    /// To the first offer that can be taken: for a caller about to start it.
+    FirstTaken,
+    /// To the last candidate: for a caller that wants to see all of them.
+    Last,
+}
+
 /// Match `order` strictly in declared tier/candidate order (no ranking logic).
 pub fn match_order(
     catalog: &Catalog,
@@ -342,6 +380,57 @@ pub fn match_order_excluding_access(
     skip_offers: &[(String, String)],
     skip_access: &[(String, String, String)],
 ) -> Result<MatchPlan> {
+    walk(
+        catalog,
+        order,
+        &mut Given(observations),
+        ledger,
+        &|| now_secs,
+        skip_offers,
+        skip_access,
+        Until::Last,
+    )
+}
+
+/// As [`match_order_excluding_access`], for a caller about to start what is found: `site` is
+/// asked about each candidate when its turn comes, and the walk ends at the first offer that can
+/// be taken. So `eligible_offers` holds that one at most, and `skipped` what came before it.
+///
+/// The decision is the same as after a full walk: the requested tier is walked first, and the
+/// first offer there, or else the first one of the other tiers, is what a full walk chooses too.
+/// `clock` is read anew for each candidate, since a reading may take long.
+pub fn match_first(
+    catalog: &Catalog,
+    order: &Order,
+    site: &mut dyn Site,
+    ledger: &Ledger,
+    clock: &dyn Fn() -> u64,
+    skip_offers: &[(String, String)],
+    skip_access: &[(String, String, String)],
+) -> Result<MatchPlan> {
+    walk(
+        catalog,
+        order,
+        site,
+        ledger,
+        clock,
+        skip_offers,
+        skip_access,
+        Until::FirstTaken,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk(
+    catalog: &Catalog,
+    order: &Order,
+    site: &mut dyn Site,
+    ledger: &Ledger,
+    clock: &dyn Fn() -> u64,
+    skip_offers: &[(String, String)],
+    skip_access: &[(String, String, String)],
+    until: Until,
+) -> Result<MatchPlan> {
     let Some(kp) = catalog.kinds.get(&order.kind) else {
         bail!("unknown kind {:?}", order.kind);
     };
@@ -349,13 +438,6 @@ pub fn match_order_excluding_access(
     let Some(req_idx) = kp.tiers.iter().position(|t| t.id == req_tier_id) else {
         bail!("kind {:?} has no tier {:?}", order.kind, req_tier_id);
     };
-
-    let obs_by_pool: HashMap<&str, &PoolObservation> =
-        observations.iter().map(|o| (o.pool.as_str(), o)).collect();
-    // ONE read-only snapshot under `state.lock`: never reaps dead holders, never mutates
-    // `slots.json` or `observe-cache.json`, and gives BOTH lane counts and pool states
-    // from one consistent view using the exact same counting/busy code as admission.
-    let snapshot = ledger.snapshot_readonly()?;
 
     let tier_sequence: Vec<(usize, &TierProfile)> = match order.order_type {
         OrderType::ThisTierWait => vec![(req_idx, &kp.tiers[req_idx])],
@@ -395,7 +477,7 @@ pub fn match_order_excluding_access(
     let mut chosen_req: Option<(Offer, Vec<SlotPlan>)> = None;
     let mut chosen_other: Option<(String, Offer, Vec<SlotPlan>)> = None;
 
-    for (tidx, tp) in &tier_sequence {
+    'tiers: for (tidx, tp) in &tier_sequence {
         let is_req_tier = *tidx == req_idx;
         let min_ctx = order.min_context_tokens.or(tp.settings.min_context_tokens);
         let needs_tools = order.tools || tp.settings.tools == Some(true);
@@ -487,9 +569,27 @@ pub fn match_order_excluding_access(
                 continue;
             }
 
+            if let Some(reason) = site.refuses(&offer) {
+                skipped.push(SkippedOffer {
+                    account: offer.account.clone(),
+                    model: offer.model.clone(),
+                    tier: tp.id.clone(),
+                    reason,
+                });
+                continue;
+            }
+
             // Evaluate EVERY pool on this offer (including shared pools) under fail-closed rules.
+            // The snapshot is taken after the readings, for a reading may take long and others
+            // take slots meanwhile. It is ONE read-only view under `state.lock`: it never reaps
+            // dead holders, never changes `slots.json` or `observe-cache.json`, and gives BOTH
+            // lane counts and pool states by the same counting/busy code as admission.
+            let readings = site.readings(&offer.quota_pools)?;
+            let obs_by_pool: HashMap<&str, &PoolObservation> =
+                readings.iter().map(|o| (o.pool.as_str(), o)).collect();
+            let snapshot = ledger.snapshot_readonly()?;
             let eval =
-                evaluate_offer_pools(catalog, &offer, order, &obs_by_pool, &snapshot, now_secs)?;
+                evaluate_offer_pools(catalog, &offer, order, &obs_by_pool, &snapshot, clock())?;
             if is_req_tier && eval.blocked_reason.is_some() {
                 req_tier_resets.extend(eval.resets);
             }
@@ -524,6 +624,9 @@ pub fn match_order_excluding_access(
                 chosen_req = Some((offer, eval.plans));
             } else if !is_req_tier && chosen_other.is_none() {
                 chosen_other = Some((tp.id.clone(), offer, eval.plans));
+            }
+            if until == Until::FirstTaken {
+                break 'tiers;
             }
         }
     }
@@ -914,7 +1017,49 @@ pub fn match_target_offer(
     ledger: &Ledger,
     now_secs: u64,
 ) -> Result<MatchPlan> {
+    match_target(
+        catalog,
+        account,
+        model,
+        access,
+        order,
+        &mut Given(observations),
+        ledger,
+        &|| now_secs,
+    )
+}
+
+/// As [`match_target_offer`], for a caller about to start the offer: `site` says whether it can
+/// be used here, and is asked for the readings of its pools only.
+#[allow(clippy::too_many_arguments)]
+pub fn match_target(
+    catalog: &Catalog,
+    account: &str,
+    model: &str,
+    access: Option<&str>,
+    order: &Order,
+    site: &mut dyn Site,
+    ledger: &Ledger,
+    clock: &dyn Fn() -> u64,
+) -> Result<MatchPlan> {
     let tier = order.tier.clone().unwrap_or_else(|| "eval".into());
+    // Nothing can be taken, and this is why.
+    let refused = |reason: String, decision: Decision| MatchPlan {
+        order: order.clone(),
+        resolved_tier: tier.clone(),
+        eligible_offers: Vec::new(),
+        skipped: vec![SkippedOffer {
+            account: account.to_owned(),
+            model: model.to_owned(),
+            tier: tier.clone(),
+            reason,
+        }],
+        decision,
+        chosen_offer: None,
+        planned_slot: None,
+        planned_slots: Vec::new(),
+    };
+    let none = |reason: String| refused(reason.clone(), Decision::NoEligible { reason });
     // The job names the account, so one that is off serves it too.
     // Without a named access, one that can run comes before one that cannot.
     let Some(offer) = catalog
@@ -930,65 +1075,27 @@ pub fn match_target_offer(
         } else {
             format!("no derived offer for {account}/{model}")
         };
-        return Ok(MatchPlan {
-            order: order.clone(),
-            resolved_tier: tier.clone(),
-            eligible_offers: Vec::new(),
-            skipped: vec![SkippedOffer {
-                account: account.to_owned(),
-                model: model.to_owned(),
-                tier,
-                reason: reason.clone(),
-            }],
-            decision: Decision::NoEligible { reason },
-            chosen_offer: None,
-            planned_slot: None,
-            planned_slots: Vec::new(),
-        });
+        return Ok(none(reason));
     };
 
     if let Some(reason) = static_reject_reason(&offer, order, order.tools, order.min_context_tokens)
     {
-        return Ok(MatchPlan {
-            order: order.clone(),
-            resolved_tier: tier.clone(),
-            eligible_offers: Vec::new(),
-            skipped: vec![SkippedOffer {
-                account: offer.account.clone(),
-                model: offer.model.clone(),
-                tier,
-                reason: reason.clone(),
-            }],
-            decision: Decision::NoEligible { reason },
-            chosen_offer: None,
-            planned_slot: None,
-            planned_slots: Vec::new(),
-        });
+        return Ok(none(reason));
     }
 
     if offer.quota_pools.is_empty() {
-        let reason = "no matching quota pool declared".to_owned();
-        return Ok(MatchPlan {
-            order: order.clone(),
-            resolved_tier: tier.clone(),
-            eligible_offers: Vec::new(),
-            skipped: vec![SkippedOffer {
-                account: offer.account.clone(),
-                model: offer.model.clone(),
-                tier,
-                reason: reason.clone(),
-            }],
-            decision: Decision::NoEligible { reason },
-            chosen_offer: None,
-            planned_slot: None,
-            planned_slots: Vec::new(),
-        });
+        return Ok(none("no matching quota pool declared".to_owned()));
     }
 
+    if let Some(reason) = site.refuses(&offer) {
+        return Ok(none(reason));
+    }
+
+    let readings = site.readings(&offer.quota_pools)?;
     let obs_by_pool: HashMap<&str, &PoolObservation> =
-        observations.iter().map(|o| (o.pool.as_str(), o)).collect();
+        readings.iter().map(|o| (o.pool.as_str(), o)).collect();
     let snapshot = ledger.snapshot_readonly()?;
-    let mut eval = evaluate_offer_pools(catalog, &offer, order, &obs_by_pool, &snapshot, now_secs)?;
+    let mut eval = evaluate_offer_pools(catalog, &offer, order, &obs_by_pool, &snapshot, clock())?;
 
     if let Some(reason) = eval.blocked_reason {
         eval.resets.sort_by_key(|(ep, _)| *ep);
@@ -1004,21 +1111,7 @@ pub fn match_target_offer(
                 reason: reason.clone(),
             }
         };
-        return Ok(MatchPlan {
-            order: order.clone(),
-            resolved_tier: tier.clone(),
-            eligible_offers: Vec::new(),
-            skipped: vec![SkippedOffer {
-                account: offer.account.clone(),
-                model: offer.model.clone(),
-                tier,
-                reason,
-            }],
-            decision,
-            chosen_offer: None,
-            planned_slot: None,
-            planned_slots: Vec::new(),
-        });
+        return Ok(refused(reason, decision));
     }
 
     let pools: Vec<String> = eval.plans.iter().map(|p| p.pool.clone()).collect();

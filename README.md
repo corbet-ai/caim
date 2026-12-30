@@ -11,6 +11,7 @@ Matching for `cai` (letter `m` of `corbet-ai`).
 - An access that declares no `argv` leaves the launch to the harness card its `harness` names: an offer of it is runnable when that card has a launch for the model, and carries that launch's command, brief delivery, output and time limit.
 - Order contract (`Order`, `OrderType`, `PriceLimit`, `Zone`).
 - Declared-order matching without ranking (`match_order`, `match_order_excluding`, `match_order_excluding_access`, `match_target_offer`, `offer_key_of`, `evaluate_pool_capacity`).
+- The same matching for a caller about to start something (`match_first`, `match_target`): a `Site` of the caller is asked about each candidate when its turn comes, first whether the offer can be used here, then what is left on its pools. The walk ends at the first offer that can be taken, with the decision a full walk comes to. So an order that the first free offer serves reads no quota at all; a plan's own quota command was measured at up to twenty seconds.
 - Kinds vocabulary loader (`load_kinds_vocab`, `validate_kinds_vocab`, `filter_kinds_by_shape`).
 - Fail-closed capacity: stale or missing observations grant no match except `unmetered` pools.
 - Review pairing (`plan_review`): a reviewer from another maker family than every builder; Muse never reviews Muse-built work. A verdict passes only when its first line is exactly `LAND` (`is_land_verdict`).
