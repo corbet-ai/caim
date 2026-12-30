@@ -119,7 +119,7 @@ dependencies = [
 [[package]]
 name = "caip"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caip.git?rev=d4be642f33ee7dc394acb192b3579ab8b04c6e70#d4be642f33ee7dc394acb192b3579ab8b04c6e70"
+source = "git+https://git.corbet.ch/corbet-ai/caip.git?rev=b2b32523720d9774baa417b620691f5779842004#b2b32523720d9774baa417b620691f5779842004"
 dependencies = [
  "anyhow",
  "caiv",
