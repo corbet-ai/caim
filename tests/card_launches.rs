@@ -6,7 +6,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use cai_m::{BriefVia, Catalog, Offer};
+use cai_m::{BriefVia, Catalog, Offer, launch_for};
 
 /// The catalogue of `common`, its vendor file replaced: the access names the `agy` card and
 /// declares no command, and one model is one the card knows, the other not.
@@ -90,6 +90,62 @@ fn files_that_date_their_facts_are_read() {
     Catalog::load(&vendors, &accounts, &profiles).unwrap();
 }
 
+/// A card of `harness` with these launches, each an id and the words of its command.
+fn card_with(harness: &str, launches: &[(&str, &[&str])]) -> caih::HarnessCard {
+    let cards = caih::embedded_cards().unwrap();
+    let mut card = cards.into_iter().find(|c| c.harness == harness).unwrap();
+    let sample = card.launches[0].clone();
+    let launch = |&(id, argv): &(&str, &[&str])| caih::CardLaunch {
+        id: id.into(),
+        argv: argv.iter().map(|&word| word.into()).collect(),
+        ..sample.clone()
+    };
+    card.launches = launches.iter().map(launch).collect();
+    card
+}
+
+#[test]
+fn the_launch_named_by_the_access_comes_first_and_none_is_picked_for_want_of_another() {
+    let picked = |card: &caih::HarnessCard, access: &str, model: &str| {
+        launch_for(card, access, model).map(|launch| launch.id.clone())
+    };
+    let card = card_with(
+        "agy",
+        &[
+            ("one", &["tool", "--model", "m1"]),
+            ("any", &["tool", "--model", "{model}"]),
+            ("two", &["tool", "--model", "maker/m2"]),
+        ],
+    );
+    assert_eq!(picked(&card, "any", "m1").as_deref(), Some("any"));
+    assert_eq!(picked(&card, "one", "m1").as_deref(), Some("one"));
+    // Without a launch of that name the one for exactly this model, also behind its provider.
+    assert_eq!(picked(&card, "absent", "m1").as_deref(), Some("one"));
+    assert_eq!(picked(&card, "absent", "m2").as_deref(), Some("two"));
+    // A name that is part of another is another model, and a launch for any model is no way out:
+    // it may lead to another provider.
+    assert_eq!(picked(&card, "absent", "m"), None);
+    assert_eq!(picked(&card, "one", "m3"), None);
+    // The only launch of a card is meant for whatever comes.
+    let card = card_with("agy", &[("any", &["tool", "{model}"])]);
+    assert_eq!(picked(&card, "absent", "m3").as_deref(), Some("any"));
+    let card = card_with("agy", &[]);
+    assert_eq!(picked(&card, "any", "m1"), None);
+}
+
+#[test]
+fn a_provider_named_in_the_access_is_never_changed() {
+    let cards = caih::embedded_cards().unwrap();
+    let card = cards.iter().find(|c| c.harness == "claude-free").unwrap();
+    let model = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
+    for access in ["claude-free-modelscope", "claude-free-modelscope-ask"] {
+        let launch = launch_for(card, access, model).unwrap();
+        assert_eq!(launch.id, access);
+        let has = |word: &str| launch.argv.iter().any(|arg| arg == word);
+        assert!(has("modelscope") && !has("longcat"), "{:?}", launch.argv);
+    }
+}
+
 /// The vendor files of the `caiv` this crate is pinned to.
 fn pinned_vendor_dir() -> PathBuf {
     // Offline, only what a build for this machine fetched is there to be asked about.
@@ -137,14 +193,8 @@ fn every_offer_left_to_a_harness_has_a_launch_in_its_card() {
                 .filter(|model| model.access.contains(&access.id))
             {
                 left_to_a_card += 1;
-                let launched = card.is_some_and(|card| {
-                    card.launches.iter().any(|launch| {
-                        launch
-                            .argv
-                            .windows(2)
-                            .any(|pair| pair[0] == card.model_flag && pair[1] == model.id)
-                    })
-                });
+                let launched =
+                    card.is_some_and(|card| launch_for(card, &access.id, &model.id).is_some());
                 if !launched {
                     missing.push(format!("{}: {} {}", vendor.name, access.harness, model.id));
                 }

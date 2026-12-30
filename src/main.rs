@@ -256,6 +256,7 @@ fn run_catalog(cat: &Catalog, command: Cmd, json: bool) -> Result<()> {
                 price_limit,
                 tools,
                 min_context_tokens: min_context,
+                inputs: Vec::new(),
                 exclude_makers: Vec::new(),
                 not_maker: None,
                 runnable_only: true,

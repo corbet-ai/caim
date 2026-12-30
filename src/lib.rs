@@ -10,9 +10,9 @@ pub mod order;
 pub mod review;
 
 pub use data::{
-    Access, AccessPath, Account, AccountFloor, BillingForm, BriefVia, Catalog, KindProfile, Model,
-    Off, Offer, OfferFloor, PoolDecl, ProfileCandidate, ProfileOrder, TierProfile, TierSettings,
-    Vendor, Zone, expand_argv_model_and_file,
+    Access, AccessPath, Account, AccountFloor, BillingForm, BriefVia, Catalog, InputKind,
+    KindProfile, Model, Off, Offer, OfferFloor, PoolDecl, ProfileCandidate, ProfileOrder,
+    TierProfile, TierSettings, Vendor, Zone, expand_argv_model_and_file, launch_for,
 };
 pub use kinds::{
     ALLOWED_MODALITIES, ALLOWED_ORIGINS, ALLOWED_SHAPES, KindEntry, filter_kinds_by_shape,

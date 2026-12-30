@@ -55,6 +55,7 @@ fn order(order_type: OrderType) -> Order {
         price_limit: PriceLimit::Any,
         tools: false,
         min_context_tokens: None,
+        inputs: Vec::new(),
         exclude_makers: vec![],
         not_maker: None,
         runnable_only: true,

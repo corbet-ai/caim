@@ -17,7 +17,7 @@ use crate::kinds::KindEntry;
 
 // The vendor files have one owner, caiv: its types and its loader.
 pub use caiv::{
-    Access, AccessPath, BriefVia, Model, OfferFloor, Vendor, expand_argv_model_and_file,
+    Access, AccessPath, BriefVia, InputKind, Model, OfferFloor, Vendor, expand_argv_model_and_file,
     validate_argv_template,
 };
 
@@ -207,6 +207,9 @@ pub struct Offer {
     pub quota_pools: Vec<String>,
     pub tools: bool,
     pub context_tokens: Option<u64>,
+    /// What the model reads besides text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<InputKind>,
     pub runnable: bool,
     pub output: String,
     pub timeout_secs: u64,
@@ -247,6 +250,14 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// The same catalogue for a caller who starts from these harness `cards` and not from the
+    /// ones built into `caih`: an offer is runnable when its card has a launch for it.
+    #[must_use]
+    pub fn with_cards(mut self, cards: Vec<HarnessCard>) -> Self {
+        self.cards = cards;
+        self
+    }
+
     /// Load and cross-validate `v_dir`, `a_dir`, and `p_dir`.
     pub fn load(v_dir: &Path, a_dir: &Path, p_dir: &Path) -> Result<Self> {
         let vendors = load_vendors(v_dir)?;
@@ -608,7 +619,8 @@ impl Catalog {
                     matched_tier = true;
                     for c in &tp.candidates {
                         if self.off(&c.account).is_none()
-                            && let Some(offer) = self.derive_candidate_offer(kp, tp, c)
+                            && let Some(offer) =
+                                self.derive_candidate_offer(kp, tp, c, tier_needs_tools(tp))
                         {
                             out.push(offer);
                         }
@@ -632,7 +644,8 @@ impl Catalog {
             }
             for c in &tp.candidates {
                 if self.off(&c.account).is_none()
-                    && let Some(offer) = self.derive_candidate_offer(kp, tp, c)
+                    && let Some(offer) =
+                        self.derive_candidate_offer(kp, tp, c, tier_needs_tools(tp))
                 {
                     out.push(offer);
                 }
@@ -658,6 +671,7 @@ impl Catalog {
         kp: &KindProfile,
         tp: &TierProfile,
         c: &ProfileCandidate,
+        needs_tools: bool,
     ) -> Option<Offer> {
         let acc = self.accounts.get(&c.account)?;
         if !acc.models_allow.is_empty() && !acc.models_allow.iter().any(|m| m == &c.model) {
@@ -668,13 +682,22 @@ impl Catalog {
         let access = if let Some(aid) = &c.access {
             vendor.access.iter().find(|a| &a.id == aid)?
         } else {
-            // Prefer first enabled access on the account, else first declared access on model.
-            model
-                .access
-                .iter()
-                .find(|aid| acc.enabled_access.contains(aid))
-                .or_else(|| model.access.first())
-                .and_then(|aid| vendor.access.iter().find(|a| &a.id == aid))?
+            // The first enabled access of the model that will do. Where a model answers a plain
+            // question by itself, the access without a harness stands first: an order that needs
+            // tools passes it over. Where none will do, the first enabled one is taken, or else
+            // the first declared one, and the matcher then says what is wrong with it.
+            let ways = || {
+                model
+                    .access
+                    .iter()
+                    .filter_map(|aid| vendor.access.iter().find(|a| &a.id == aid))
+            };
+            let enabled = |a: &&Access| acc.enabled_access.contains(&a.id);
+            ways()
+                .filter(enabled)
+                .find(|a| a.tools || !needs_tools)
+                .or_else(|| ways().find(enabled))
+                .or_else(|| ways().next())?
         };
         let enabled = acc.enabled_access.iter().any(|a| a == &access.id);
         let quota_pools = self.quota_pools_for(acc, model);
@@ -708,8 +731,40 @@ impl Catalog {
     }
 }
 
-/// The launch for `model` of the card that `access` names, where the access declares no command
-/// of its own: the card's launch whose command names the model after the card's model flag.
+/// Whether every order on this tier needs tools, whatever the order itself says.
+pub(crate) fn tier_needs_tools(tier: &TierProfile) -> bool {
+    tier.settings.tools == Some(true)
+}
+
+/// The launch of `card` that starts `model` through the access `access`, in this order:
+/// 1. the launch named like the access, when its command names this model or takes any
+///    (`{model}`);
+/// 2. another launch whose command names exactly this model;
+/// 3. the only launch of a card, when it takes any model.
+///
+/// Nothing else: a card with several launches has them for different providers or rights, and a
+/// launch picked for want of a better one would run the order somewhere else than was matched.
+pub fn launch_for<'c>(card: &'c HarnessCard, access: &str, model: &str) -> Option<&'c CardLaunch> {
+    let takes_any = |l: &CardLaunch| l.argv.iter().any(|a| a.contains("{model}"));
+    // The whole word, or what follows the provider in `provider/model`; no part of a longer name.
+    let names_it = |l: &CardLaunch| {
+        !takes_any(l)
+            && l.argv
+                .iter()
+                .any(|a| a == model || a.rsplit_once('/').is_some_and(|(_, tail)| tail == model))
+    };
+    let named = || card.launches.iter().filter(|l| l.id == access);
+    named()
+        .find(|l| names_it(l))
+        .or_else(|| named().find(|l| takes_any(l)))
+        .or_else(|| card.launches.iter().find(|l| names_it(l)))
+        .or_else(|| match card.launches.as_slice() {
+            [only] if takes_any(only) => Some(only),
+            _ => None,
+        })
+}
+
+/// The launch the card of `access` holds for `model`, where the access declares no command.
 fn card_launch<'c>(
     cards: &'c [HarnessCard],
     access: &Access,
@@ -720,12 +775,7 @@ fn card_launch<'c>(
         return None;
     }
     let card = cards.iter().find(|card| card.harness == access.harness)?;
-    card.launches.iter().find(|launch| {
-        launch
-            .argv
-            .windows(2)
-            .any(|pair| pair[0] == card.model_flag && pair[1] == model)
-    })
+    launch_for(card, &access.id, model)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -756,7 +806,7 @@ fn build_offer(
     // The access' own command, or else the launch its harness card holds for this model.
     let (argv, output, timeout_secs, brief_via) = match launch {
         Some(launch) => (
-            launch.argv.clone(),
+            expand_argv_model_and_file(&launch.argv, &model.id, None).unwrap_or_default(),
             launch.output.clone(),
             launch.timeout_secs,
             match launch.brief_via {
@@ -856,6 +906,7 @@ fn build_offer(
         quota_pools,
         tools: access.tools,
         context_tokens: model.context_tokens,
+        inputs: model.inputs.clone(),
         runnable,
         output,
         timeout_secs,

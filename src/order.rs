@@ -18,7 +18,9 @@ use caio::{ObservationStatus, PoolObservation};
 use cais::{Ledger, LedgerSnapshot, SlotPlan};
 use serde::{Deserialize, Serialize};
 
-use crate::data::{BillingForm, Catalog, Offer, PoolDecl, TierProfile, Zone};
+use crate::data::{
+    BillingForm, Catalog, InputKind, Offer, PoolDecl, TierProfile, Zone, tier_needs_tools,
+};
 
 /// Result of evaluating a single pool's current capacity under fail-closed age/status rules.
 #[derive(Debug, Clone, PartialEq)]
@@ -216,10 +218,15 @@ pub struct Order {
     pub zone: Zone,
     #[serde(default)]
     pub price_limit: PriceLimit,
+    /// The work needs tools: to read more than what is sent along, to run something, to write
+    /// files. Without them a model may be asked directly, where it can be.
     #[serde(default)]
     pub tools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_context_tokens: Option<u64>,
+    /// What comes along besides text; only a model that reads all of it is taken.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<InputKind>,
     #[serde(default)]
     pub exclude_makers: Vec<String>,
     /// Reviewer orders: only offers whose maker differs from this maker are eligible.
@@ -479,8 +486,10 @@ fn walk(
 
     'tiers: for (tidx, tp) in &tier_sequence {
         let is_req_tier = *tidx == req_idx;
-        let min_ctx = order.min_context_tokens.or(tp.settings.min_context_tokens);
-        let needs_tools = order.tools || tp.settings.tools == Some(true);
+        // The larger of the two: an order that knows how much it brings does not lift what the
+        // tier asks for.
+        let min_ctx = order.min_context_tokens.max(tp.settings.min_context_tokens);
+        let needs_tools = order.tools || tier_needs_tools(tp);
 
         for cand in &tp.candidates {
             let triple_attempted = skip_access.iter().any(|(a, m, acc)| {
@@ -516,7 +525,7 @@ fn walk(
                 });
                 continue;
             }
-            let Some(offer) = catalog.derive_candidate_offer(kp, tp, cand) else {
+            let Some(offer) = catalog.derive_candidate_offer(kp, tp, cand, needs_tools) else {
                 let reason = if catalog.is_model_disallowed(&cand.account, &cand.model) {
                     format!(
                         "model {} not allowed by models_allow on account {}",
@@ -1061,14 +1070,15 @@ pub fn match_target(
     };
     let none = |reason: String| refused(reason.clone(), Decision::NoEligible { reason });
     // The job names the account, so one that is off serves it too.
-    // Without a named access, one that can run comes before one that cannot.
+    // Without a named access, one that can run comes before one that cannot, and one that has the
+    // tools the order needs before one that has none.
     let Some(offer) = catalog
         .named_offers()
         .into_iter()
         .filter(|o| {
             o.account == account && o.model == model && access.is_none_or(|a| o.access_id == a)
         })
-        .min_by_key(|o| !o.runnable)
+        .min_by_key(|o| (!o.runnable, order.tools && !o.tools))
     else {
         let reason = if catalog.is_model_disallowed(account, model) {
             format!("model {model} not allowed by models_allow on account {account}")
@@ -1167,6 +1177,13 @@ fn static_reject_reason(
     }
     if needs_tools && !offer.tools {
         return Some("access path does not support tool use".into());
+    }
+    if let Some(kind) = order
+        .inputs
+        .iter()
+        .find(|kind| !offer.inputs.contains(kind))
+    {
+        return Some(format!("not known to read an input of kind {kind}"));
     }
     if let Some(min) = min_ctx {
         match offer.context_tokens {
@@ -1706,6 +1723,7 @@ model = "sonnet"
             price_limit: PriceLimit::Any,
             tools: false,
             min_context_tokens: None,
+            inputs: Vec::new(),
             exclude_makers: vec![],
             not_maker: None,
             runnable_only: true,

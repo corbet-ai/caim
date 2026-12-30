@@ -1,6 +1,6 @@
 [package]
 name = "cai-m"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Matching: vendor/account/profile data, derived offers, order contract and matching"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
@@ -15,11 +15,11 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-caih = { git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "662181500d6b277462bde1a7d772204da3971be1", version = "0.1.0" }
-caio = { git = "https://git.corbet.ch/corbet-ai/caio.git", rev = "b1e21d357824762f3332a1304c66fa578491222f", version = "0.1.0" }
-caip = { git = "https://git.corbet.ch/corbet-ai/caip.git", rev = "b2b32523720d9774baa417b620691f5779842004", version = "0.1.0" }
-cais = { git = "https://git.corbet.ch/corbet-ai/cais.git", rev = "f00d3c1ec854fca4b4de8c8370e3f8956436fe98", version = "0.1.0" }
-caiv = { git = "https://git.corbet.ch/corbet-ai/caiv.git", rev = "d026405496fc9bc8e1f14e31a5d936d60f871295", version = "0.1.0", default-features = false }
+caih = { git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "026fe92b0bfeb04b23bf2e45acadb1c69666f402", version = "0.1.0" }
+caio = { git = "https://git.corbet.ch/corbet-ai/caio.git", rev = "7691be13703855c6f960d5d079cfc9723547489e", version = "0.1.0" }
+caip = { git = "https://git.corbet.ch/corbet-ai/caip.git", rev = "bc3d36c544d9085aec10284ec52322cb11098a8f", version = "0.1.0" }
+cais = { git = "https://git.corbet.ch/corbet-ai/cais.git", rev = "c43a10c5c1a5a9a4086a120f0b8169455316ef0d", version = "0.1.0" }
+caiv = { git = "https://git.corbet.ch/corbet-ai/caiv.git", rev = "17c5ea12dc22c36634ebfc5e8e3cfaaa3ebd1cab", version = "0.2.0", default-features = false }
 
 [dev-dependencies]
 tempfile = "3.27.0"
