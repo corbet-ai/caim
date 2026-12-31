@@ -91,8 +91,8 @@ dependencies = [
 
 [[package]]
 name = "caih"
-version = "0.3.0"
-source = "git+https://git.corbet.ch/corbet-ai/caih.git?rev=ce69ece0cce3513c0e14bdf7cb7df6b32dc6b95d#ce69ece0cce3513c0e14bdf7cb7df6b32dc6b95d"
+version = "0.4.0"
+source = "git+https://git.corbet.ch/corbet-ai/caih.git?rev=08b9cfa05eff9a70513a392c39b948ffd03ef372#08b9cfa05eff9a70513a392c39b948ffd03ef372"
 dependencies = [
  "anyhow",
  "cfrgl",
@@ -105,8 +105,8 @@ dependencies = [
 
 [[package]]
 name = "caio"
-version = "0.3.1"
-source = "git+https://git.corbet.ch/corbet-ai/caio.git?rev=9f146c3015a3225581ce234dc4e79ebebade4eb5#9f146c3015a3225581ce234dc4e79ebebade4eb5"
+version = "0.4.0"
+source = "git+https://git.corbet.ch/corbet-ai/caio.git?rev=8bc3fe37ecf06d7fe37d6b8a571f77b99b72f18e#8bc3fe37ecf06d7fe37d6b8a571f77b99b72f18e"
 dependencies = [
  "anyhow",
  "caih",
@@ -118,8 +118,8 @@ dependencies = [
 
 [[package]]
 name = "caip"
-version = "0.2.2"
-source = "git+https://git.corbet.ch/corbet-ai/caip.git?rev=7302d4a2815f6894fe94b55e1f53aa4e9db3c7f0#7302d4a2815f6894fe94b55e1f53aa4e9db3c7f0"
+version = "0.2.3"
+source = "git+https://git.corbet.ch/corbet-ai/caip.git?rev=06b848fe027241f6542eca32aef386b56090fa49#06b848fe027241f6542eca32aef386b56090fa49"
 dependencies = [
  "anyhow",
  "caiv",
@@ -133,7 +133,7 @@ dependencies = [
 [[package]]
 name = "cais"
 version = "0.3.0"
-source = "git+https://git.corbet.ch/corbet-ai/cais.git?rev=42cb5111b655ca9a8c8dfb5ce58ae8136ff9c3fc#42cb5111b655ca9a8c8dfb5ce58ae8136ff9c3fc"
+source = "git+https://git.corbet.ch/corbet-ai/cais.git?rev=80b9dd4623c1570bced449edc03329cc0de11c26#80b9dd4623c1570bced449edc03329cc0de11c26"
 dependencies = [
  "anyhow",
  "caih",
@@ -145,8 +145,8 @@ dependencies = [
 
 [[package]]
 name = "caiv"
-version = "0.4.0"
-source = "git+https://git.corbet.ch/corbet-ai/caiv.git?rev=6dea56c639c829d1f2646bc8c4694023df0e695b#6dea56c639c829d1f2646bc8c4694023df0e695b"
+version = "0.4.1"
+source = "git+https://git.corbet.ch/corbet-ai/caiv.git?rev=ae9e1229e55b7628eec50e8783f35fa8c9c2f483#ae9e1229e55b7628eec50e8783f35fa8c9c2f483"
 dependencies = [
  "anyhow",
  "caio",
