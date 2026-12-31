@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use anyhow::{Result, bail};
+use caih::error::{ErrorInfo, ErrorKind};
 use caio::{ObservationStatus, PoolObservation};
 use cais::{Ledger, LedgerSnapshot, SlotPlan};
 use serde::{Deserialize, Serialize};
@@ -33,7 +34,50 @@ pub enum PoolCapacity {
     },
     Unknown {
         reason: String,
+        /// Whether asking again may help. It does not where a person has to do something first.
+        passes: bool,
     },
+}
+
+/// Why a plan could not be read, in words for a person, and whether asking again may help.
+fn unread(error: &ErrorInfo) -> (String, bool) {
+    let (why, passes) = match error.kind {
+        ErrorKind::TimedOut => ("its program did not answer in time", true),
+        ErrorKind::NetworkError => ("there was no connection", true),
+        ErrorKind::RateLimit => ("it was asked too often", true),
+        ErrorKind::AuthError => ("nobody is signed in there", false),
+        ErrorKind::ObserverMissingBinary => ("the program that tells it is not installed", false),
+        ErrorKind::ObserverMisconfigured
+        | ErrorKind::ObserverGroupMissing
+        | ErrorKind::ObserverProviderMissing => (
+            "the account's settings do not fit what its program tells",
+            false,
+        ),
+        // The rest is rare, and whoever looks further needs the code.
+        _ => return (format!("its program failed ({error})"), true),
+    };
+    (why.to_owned(), passes)
+}
+
+/// `9%`, `12 requests`: with one digit behind the point at most.
+fn amount(n: f64, unit: &str) -> String {
+    let n = (n * 10.0).round() / 10.0;
+    match unit {
+        "percent" => format!("{n}%"),
+        unit => format!("{n} {unit}"),
+    }
+}
+
+/// `5 seconds`, `17 minutes`, `3 hours`, `2 days`: roughly, for a person.
+pub fn about(secs: u64) -> String {
+    let (n, unit) = match secs {
+        0..=119 => (secs, "second"),
+        120..=7_199 => (secs / 60, "minute"),
+        7_200..=172_799 => (secs / 3_600, "hour"),
+        _ => (secs / 86_400, "day"),
+    };
+    let s = if n == 1 { "" } else { "s" };
+    format!("{n} {unit}{s}")
 }
 
 /// Evaluate a declared pool's spendable capacity at `now_secs`.
@@ -55,42 +99,34 @@ pub fn evaluate_pool_capacity(
             observed_at: None,
         };
     }
-    let Some(o) = obs else {
-        return PoolCapacity::Unknown {
-            reason: format!("pool {} capacity unknown: no observation", decl.id),
-        };
+    let unknown = |why: String, passes| PoolCapacity::Unknown {
+        reason: format!("what is left of {} {why}", decl.id),
+        passes,
     };
-    if o.status != ObservationStatus::Ok {
-        let status_label = match o.status {
-            ObservationStatus::Ok => "ok",
-            ObservationStatus::NoMeter => "no_meter",
-            ObservationStatus::ActivityOnly => "activity_only",
-            ObservationStatus::Error => "error",
-        };
-        let detail = match &o.error {
-            Some(err) => format!("{status_label} ({err})"),
-            None => status_label.to_owned(),
-        };
-        return PoolCapacity::Unknown {
-            reason: format!(
-                "pool {} capacity unknown: observation status {detail}",
-                decl.id
-            ),
-        };
+    let Some(o) = obs else {
+        return unknown("is not known: nobody has read it".to_owned(), true);
+    };
+    match (o.status, &o.error) {
+        (ObservationStatus::Ok, _) => {}
+        (ObservationStatus::Error, Some(error)) => {
+            let (why, passes) = unread(error);
+            return unknown(format!("could not be read: {why}"), passes);
+        }
+        (ObservationStatus::Error, None) => {
+            return unknown("could not be read".to_owned(), true);
+        }
+        (ObservationStatus::NoMeter | ObservationStatus::ActivityOnly, _) => {
+            return unknown("is not known: nothing tells it".to_owned(), false);
+        }
     }
     let Some(obs_epoch) = caio::time::parse_rfc3339(&o.observed_at) else {
-        return PoolCapacity::Unknown {
-            reason: format!("pool {} capacity unknown: invalid observed_at", decl.id),
-        };
+        return unknown("is not known: its reading has no time".to_owned(), true);
     };
     let age = now_secs.saturating_sub(obs_epoch).max(o.age_secs);
     if age > decl.max_age_secs {
-        return PoolCapacity::Unknown {
-            reason: format!(
-                "pool {} capacity unknown: reading age {}s exceeds max_age {}s",
-                decl.id, age, decl.max_age_secs
-            ),
-        };
+        let (age, most) = (about(age), about(decl.max_age_secs));
+        let why = format!("is not known: its last reading is {age} old, and {most} is the most");
+        return unknown(why, true);
     }
     let effective_observed_at = obs_epoch.min(now_secs.saturating_sub(o.age_secs));
     match o.left {
@@ -99,12 +135,7 @@ pub fn evaluate_pool_capacity(
             unmetered: false,
             observed_at: Some(effective_observed_at),
         },
-        _ => PoolCapacity::Unknown {
-            reason: format!(
-                "pool {} capacity unknown: missing remaining balance",
-                decl.id
-            ),
-        },
+        _ => unknown("is not known: its reading names no number".to_owned(), true),
     }
 }
 
@@ -250,12 +281,41 @@ fn default_holder() -> String {
     "dry-run".into()
 }
 
+/// What stands between an order and an offer, as far as it decides what to do next. The words for
+/// a person are in [`SkippedOffer::reason`]; a program goes by this and never by the words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Hurdle {
+    /// As many orders run on it as it takes at a time.
+    Busy,
+    /// What is left of its plan could not be read, and nothing is taken blindly.
+    Unread,
+    /// Its plan is used up, or down to what is kept back.
+    UsedUp,
+    /// The order has tried it.
+    Tried,
+    /// It cannot be used from here as things are set up: switched off, not installed, nobody
+    /// signed in, not allowed by the settings.
+    NotHere,
+    /// The order and the offer do not fit together: the zone, the price, the maker, what comes
+    /// along.
+    Unfit,
+}
+
+impl Hurdle {
+    /// Whether the same order may be taken later though nobody changes anything.
+    pub fn passes(self) -> bool {
+        matches!(self, Hurdle::Busy | Hurdle::Unread | Hurdle::UsedUp)
+    }
+}
+
 /// Why a candidate was skipped during matching.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkippedOffer {
     pub account: String,
     pub model: String,
     pub tier: String,
+    pub hurdle: Hurdle,
     pub reason: String,
 }
 
@@ -297,6 +357,9 @@ pub struct MatchPlan {
     pub resolved_tier: String,
     pub eligible_offers: Vec<Offer>,
     pub skipped: Vec<SkippedOffer>,
+    /// When the first of the offers whose plan is used up is back, where one says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_again_at: Option<String>,
     pub decision: Decision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chosen_offer: Option<Offer>,
@@ -480,6 +543,8 @@ fn walk(
     let mut req_tier_unknown_count = 0usize;
     let mut other_tier_unknown_count = 0usize;
     let mut req_tier_resets: Vec<(u64, String)> = Vec::new();
+    // Of the other tiers too: an order that may take any of them can be given again then.
+    let mut resets: Vec<(u64, String)> = Vec::new();
 
     let mut chosen_req: Option<(Offer, Vec<SlotPlan>)> = None;
     let mut chosen_other: Option<(String, Offer, Vec<SlotPlan>)> = None;
@@ -492,6 +557,15 @@ fn walk(
         let needs_tools = order.tools || tier_needs_tools(tp);
 
         for cand in &tp.candidates {
+            let mut skip = |hurdle, reason| {
+                skipped.push(SkippedOffer {
+                    account: cand.account.clone(),
+                    model: cand.model.clone(),
+                    tier: tp.id.clone(),
+                    hurdle,
+                    reason,
+                });
+            };
             let triple_attempted = skip_access.iter().any(|(a, m, acc)| {
                 a == &cand.account
                     && m == &cand.model
@@ -504,42 +578,25 @@ fn walk(
                 .any(|(a, m)| a == &cand.account && m == &cand.model)
                 || triple_attempted
             {
-                skipped.push(SkippedOffer {
-                    account: cand.account.clone(),
-                    model: cand.model.clone(),
-                    tier: tp.id.clone(),
-                    reason: "already attempted".into(),
-                });
+                skip(Hurdle::Tried, "already attempted".to_owned());
                 continue;
             }
 
             if let Some(off) = catalog.off(&cand.account) {
-                skipped.push(SkippedOffer {
-                    account: cand.account.clone(),
-                    model: cand.model.clone(),
-                    tier: tp.id.clone(),
-                    reason: format!(
-                        "account {} is off since {}: {}",
-                        cand.account, off.since, off.reason
-                    ),
-                });
+                let why = format!(
+                    "this account is switched off since {}: {}",
+                    off.since, off.reason
+                );
+                skip(Hurdle::NotHere, why);
                 continue;
             }
             let Some(offer) = catalog.derive_candidate_offer(kp, tp, cand, needs_tools) else {
-                let reason = if catalog.is_model_disallowed(&cand.account, &cand.model) {
-                    format!(
-                        "model {} not allowed by models_allow on account {}",
-                        cand.model, cand.account
-                    )
+                let why = if catalog.is_model_disallowed(&cand.account, &cand.model) {
+                    NOT_ALLOWED
                 } else {
-                    "could not derive offer".into()
+                    "the settings name no way to it"
                 };
-                skipped.push(SkippedOffer {
-                    account: cand.account.clone(),
-                    model: cand.model.clone(),
-                    tier: tp.id.clone(),
-                    reason,
-                });
+                skip(Hurdle::NotHere, why.to_owned());
                 continue;
             };
 
@@ -548,43 +605,23 @@ fn walk(
                     && m == &offer.model
                     && (acc.is_empty() || *acc == offer.access_id)
             }) {
-                skipped.push(SkippedOffer {
-                    account: offer.account.clone(),
-                    model: offer.model.clone(),
-                    tier: tp.id.clone(),
-                    reason: "already attempted (access)".into(),
-                });
+                skip(Hurdle::Tried, "already attempted (access)".to_owned());
                 continue;
             }
-            if let Some(reason) = static_reject_reason(&offer, order, needs_tools, min_ctx) {
-                skipped.push(SkippedOffer {
-                    account: offer.account.clone(),
-                    model: offer.model.clone(),
-                    tier: tp.id.clone(),
-                    reason,
-                });
+            if let Some((hurdle, why)) = static_reject_reason(&offer, order, needs_tools, min_ctx) {
+                skip(hurdle, why);
                 continue;
             }
 
             // Every executable offer must map to at least one declared quota pool (fail closed on
             // unmatched quota_group).
             if offer.quota_pools.is_empty() {
-                skipped.push(SkippedOffer {
-                    account: offer.account.clone(),
-                    model: offer.model.clone(),
-                    tier: tp.id.clone(),
-                    reason: "no matching quota pool declared".into(),
-                });
+                skip(Hurdle::NotHere, NO_POOL.to_owned());
                 continue;
             }
 
-            if let Some(reason) = site.refuses(&offer) {
-                skipped.push(SkippedOffer {
-                    account: offer.account.clone(),
-                    model: offer.model.clone(),
-                    tier: tp.id.clone(),
-                    reason,
-                });
+            if let Some(why) = site.refuses(&offer) {
+                skip(Hurdle::NotHere, why);
                 continue;
             }
 
@@ -599,11 +636,11 @@ fn walk(
             let snapshot = ledger.snapshot_readonly()?;
             let eval =
                 evaluate_offer_pools(catalog, &offer, order, &obs_by_pool, &snapshot, clock())?;
-            if is_req_tier && eval.blocked_reason.is_some() {
-                req_tier_resets.extend(eval.resets);
-            }
-
-            if let Some(reason) = eval.blocked_reason {
+            if let Some((hurdle, why)) = eval.blocked {
+                if is_req_tier {
+                    req_tier_resets.extend(eval.resets.iter().cloned());
+                }
+                resets.extend(eval.resets);
                 // Unknown capacity ALWAYS fails closed before busy-lanes/quota-wait: on a
                 // multi-pool offer, if any pool has unknown capacity we must never turn
                 // NoEligible into Decision::Wait just because lanes are full.
@@ -613,17 +650,12 @@ fn walk(
                     } else {
                         other_tier_unknown_count += 1;
                     }
-                } else if eval.blocked_by_lanes && is_req_tier {
+                } else if hurdle == Hurdle::Busy && is_req_tier {
                     req_tier_lane_blocked_count += 1;
                 } else if is_req_tier {
                     req_tier_known_blocked_count += 1;
                 }
-                skipped.push(SkippedOffer {
-                    account: offer.account.clone(),
-                    model: offer.model.clone(),
-                    tier: tp.id.clone(),
-                    reason,
-                });
+                skip(hurdle, why);
                 continue;
             }
 
@@ -643,6 +675,7 @@ fn walk(
     req_tier_resets.sort_by_key(|(ep, _)| *ep);
     let earliest_reset = req_tier_resets.first().map(|(_, s)| s.clone());
     let earliest_reset_epoch = req_tier_resets.first().map(|(ep, _)| *ep);
+    let free_again_at = resets.into_iter().min().map(|(_, s)| s);
 
     let (decision, chosen_offer, planned_slots) = if let Some((offer, plans)) = chosen_req {
         let pools: Vec<String> = plans.iter().map(|p| p.pool.clone()).collect();
@@ -666,9 +699,7 @@ fn walk(
                         Decision::Wait {
                             tier: req_tier_id.to_owned(),
                             earliest_reset_at: None,
-                            reason:
-                                "requested tier offers are busy: all lanes in use; wait for a lane"
-                                    .into(),
+                            reason: format!("tier {req_tier_id} is busy"),
                         },
                         None,
                         Vec::new(),
@@ -678,7 +709,7 @@ fn walk(
                         Decision::Wait {
                             tier: req_tier_id.to_owned(),
                             earliest_reset_at: earliest_reset,
-                            reason: "requested tier has eligible offers but all pools are exhausted or protected".into(),
+                            reason: format!("the plans for tier {req_tier_id} are used up"),
                         },
                         None,
                         Vec::new(),
@@ -686,9 +717,7 @@ fn walk(
                 } else if req_tier_unknown_count > 0 {
                     (
                         Decision::NoEligible {
-                            reason: format!(
-                                "tier {req_tier_id} has candidate offers but pool capacity is unknown (stale, missing, or failed observation)"
-                            ),
+                            reason: UNREAD.to_owned(),
                         },
                         None,
                         Vec::new(),
@@ -696,7 +725,7 @@ fn walk(
                 } else {
                     (
                         Decision::NoEligible {
-                            reason: format!("no eligible offer on tier {req_tier_id}"),
+                            reason: format!("nobody on tier {req_tier_id} fits the order"),
                         },
                         None,
                         Vec::new(),
@@ -713,7 +742,7 @@ fn walk(
                         Decision::Wait {
                             tier: req_tier_id.to_owned(),
                             earliest_reset_at: earliest_reset,
-                            reason: "earliest pool reset arrives before deadline".into(),
+                            reason: format!("tier {req_tier_id} is free again before the deadline"),
                         },
                         None,
                         Vec::new(),
@@ -738,7 +767,7 @@ fn walk(
                         Decision::Wait {
                             tier: req_tier_id.to_owned(),
                             earliest_reset_at: earliest_reset,
-                            reason: "no higher-tier offer available".into(),
+                            reason: format!("neither tier {req_tier_id} nor a better one is free"),
                         },
                         None,
                         Vec::new(),
@@ -746,7 +775,7 @@ fn walk(
                 } else if req_tier_unknown_count > 0 || other_tier_unknown_count > 0 {
                     (
                         Decision::NoEligible {
-                            reason: "all matching pools have unknown capacity (stale, missing, or failed observation)".into(),
+                            reason: UNREAD.to_owned(),
                         },
                         None,
                         Vec::new(),
@@ -754,7 +783,7 @@ fn walk(
                 } else {
                     (
                         Decision::NoEligible {
-                            reason: "no eligible offer on requested or higher tiers".into(),
+                            reason: format!("nobody on tier {req_tier_id} or a better one"),
                         },
                         None,
                         Vec::new(),
@@ -780,7 +809,7 @@ fn walk(
                 } else if req_tier_unknown_count > 0 || other_tier_unknown_count > 0 {
                     (
                         Decision::NoEligible {
-                            reason: "all matching pools have unknown capacity (stale, missing, or failed observation)".into(),
+                            reason: UNREAD.to_owned(),
                         },
                         None,
                         Vec::new(),
@@ -788,7 +817,7 @@ fn walk(
                 } else {
                     (
                         Decision::NoEligible {
-                            reason: "no eligible offer available across tier ladder".into(),
+                            reason: "nobody on any tier".to_owned(),
                         },
                         None,
                         Vec::new(),
@@ -804,6 +833,7 @@ fn walk(
         resolved_tier: req_tier_id.to_owned(),
         eligible_offers,
         skipped,
+        free_again_at,
         decision,
         chosen_offer,
         planned_slot,
@@ -811,14 +841,29 @@ fn walk(
     })
 }
 
+/// Said of a decision where a plan could not be read.
+const UNREAD: &str = "what is left of the plans could not be read";
+const NO_POOL: &str = "no plan is declared for it, so nobody knows what is left";
+const NOT_ALLOWED: &str = "the settings of this account do not allow the model";
+
 struct OfferPoolEval {
     plans: Vec<SlotPlan>,
-    blocked_reason: Option<String>,
+    /// What blocks the offer, and in words. [`Hurdle::Busy`] where nothing but its lanes do: a
+    /// `wait` order waits for one then and never gives up as if nobody fitted.
+    blocked: Option<(Hurdle, String)>,
+    /// Among what blocks it is a capacity nobody knows. Kept apart from the hurdle, which is
+    /// [`Hurdle::NotHere`] where asking again does not help.
     blocked_by_unknown: bool,
-    /// Blocked only because every lane of the offer is in use (a `wait` order must wait
-    /// for a lane here, never bail as ineligible).
-    blocked_by_lanes: bool,
     resets: Vec<(u64, String)>,
+}
+
+/// ` until <time>` where a block says when it ends and that is still to come.
+fn until(resets_at: Option<&str>, now_secs: u64) -> String {
+    let ahead = |r: &&str| caio::time::parse_rfc3339(r).is_some_and(|ep| ep > now_secs);
+    resets_at
+        .filter(ahead)
+        .map(|r| format!(" until {r}"))
+        .unwrap_or_default()
 }
 
 /// Keep the reset time of one thing that blocks an offer, or note that none was said.
@@ -846,7 +891,7 @@ fn evaluate_offer_pools(
     snapshot: &LedgerSnapshot,
     now_secs: u64,
 ) -> Result<OfferPoolEval> {
-    let mut blocked_reason: Option<String> = None;
+    let mut blocked: Option<(Hurdle, String)> = None;
     let mut blocked_by_unknown = false;
     let mut plans: Vec<SlotPlan> = Vec::with_capacity(offer.quota_pools.len());
     let mut resets: Vec<(u64, String)> = Vec::new();
@@ -860,23 +905,33 @@ fn evaluate_offer_pools(
     for pool_id in &offer.quota_pools {
         let Some((_, pool_decl)) = catalog.pool_decl(pool_id) else {
             blocked_by_unknown = true;
-            blocked_reason = Some(format!("pool {pool_id} capacity unknown: undeclared pool"));
+            blocked = Some((
+                Hurdle::NotHere,
+                format!("its plan {pool_id} is not declared"),
+            ));
             continue;
         };
         let res_state = snapshot.pool_state(pool_id);
         let obs = obs_by_pool.get(pool_id.as_str()).copied();
         match evaluate_pool_capacity(pool_decl, obs, now_secs) {
-            PoolCapacity::Unknown { reason } => {
+            PoolCapacity::Unknown { reason, passes } => {
                 blocked_by_unknown = true;
-                blocked_reason = Some(reason);
+                let hurdle = if passes {
+                    Hurdle::Unread
+                } else {
+                    Hurdle::NotHere
+                };
+                blocked = Some((hurdle, reason));
             }
             PoolCapacity::Known { available, .. } => {
                 // Only a pool that blocks has a reset worth waiting for.
                 let resets_at = obs.and_then(|o| o.resets_at.as_deref());
                 if available <= 0.0 {
                     note_reset(resets_at, now_secs, &mut resets, &mut reset_unsaid);
-                    blocked_reason
-                        .get_or_insert_with(|| format!("pool {pool_id} exhausted (0 left)"));
+                    let until = until(resets_at, now_secs);
+                    blocked.get_or_insert_with(|| {
+                        (Hurdle::UsedUp, format!("{pool_id} is used up{until}"))
+                    });
                 } else {
                     let reserved = res_state.active_units;
                     let spendable = (available - reserved - pool_decl.protected_reserve).max(0.0);
@@ -884,18 +939,24 @@ fn evaluate_offer_pools(
                         && order.units > 0.0
                         && available - reserved - order.units >= pool_decl.protected_reserve - 1e-9;
                     let reason = (!allowed).then(|| {
-                        format!(
-                            "refused slot on {pool_id}: requesting {} would cross protected reserve {} (available={available}, reserved={reserved}, spendable={spendable})",
-                            order.units, pool_decl.protected_reserve
-                        )
+                        let of = |n| amount(n, &pool_decl.unit);
+                        let until = until(resets_at, now_secs);
+                        let mut said = format!("{pool_id} has {} left{until}", of(available));
+                        if reserved > 0.0 {
+                            said.push_str(&format!(", {} of it for orders that run", of(reserved)));
+                        }
+                        let kept = pool_decl.protected_reserve;
+                        said.push_str(&format!(", and {} is kept back", of(kept)));
+                        // Enough by the look of it: then it is the size of an order that decides.
+                        if available - reserved > kept {
+                            said.push_str(&format!(" (an order counts for {})", of(order.units)));
+                        }
+                        said
                     });
                     if !allowed {
                         note_reset(resets_at, now_secs, &mut resets, &mut reset_unsaid);
-                        blocked_reason.get_or_insert_with(|| {
-                            reason.clone().unwrap_or_else(|| {
-                                format!("pool {pool_id} blocked by protected reserve")
-                            })
-                        });
+                        let why = reason.clone().unwrap_or_default();
+                        blocked.get_or_insert((Hurdle::UsedUp, why));
                     }
                     plans.push(SlotPlan {
                         pool: pool_id.clone(),
@@ -917,11 +978,12 @@ fn evaluate_offer_pools(
     if !blocked_by_unknown && let Some(ex) = snapshot.offer_exhausted(&offer_key, now_secs) {
         let reset_s = caio::time::format_rfc3339(ex.until_epoch);
         resets.push((ex.until_epoch, reset_s.clone()));
-        blocked_reason.get_or_insert_with(|| {
-            format!(
-                "offer {offer_key} exhausted ({}) until {reset_s}",
+        blocked.get_or_insert_with(|| {
+            let why = format!(
+                "its provider turned the last order down ({}); nothing is sent there until {reset_s}",
                 ex.reason
-            )
+            );
+            (Hurdle::UsedUp, why)
         });
     }
 
@@ -958,19 +1020,25 @@ fn evaluate_offer_pools(
             match min_win {
                 None => {
                     blocked_by_unknown = true;
-                    blocked_reason = Some(format!(
-                        "offer {offer_key} capacity unknown: missing required {} meter for {} floor",
+                    let why = format!(
+                        "the reading of its plan names nothing for `{}`, and {} looks at that",
                         floor.meter, order.kind
-                    ));
+                    );
+                    blocked = Some((Hurdle::Unread, why));
                     break;
                 }
                 Some((left, resets_at, pool_id)) if left <= floor.min_percent => {
                     note_reset(resets_at, now_secs, &mut resets, &mut reset_unsaid);
-                    blocked_reason.get_or_insert_with(|| {
-                        format!(
-                            "offer {offer_key} blocked by {} floor on {pool_id}: {} meter {left}% is not above {}%",
-                            order.kind, floor.meter, floor.min_percent
-                        )
+                    blocked.get_or_insert_with(|| {
+                        let why = format!(
+                            "{pool_id} has {} left for `{}`{}, and {} gets the plan only above {}%",
+                            amount(left, "percent"),
+                            floor.meter,
+                            until(resets_at, now_secs),
+                            order.kind,
+                            floor.min_percent
+                        );
+                        (Hurdle::UsedUp, why)
                     });
                 }
                 Some(_) => {}
@@ -980,14 +1048,13 @@ fn evaluate_offer_pools(
 
     // Busy lanes are looked at last: a quota that is also used up keeps its reset time, and
     // only an offer blocked by nothing else waits for a lane. Unknown capacity wins over both.
-    let mut blocked_by_lanes = false;
-    if !blocked_by_unknown && snapshot.is_offer_busy(&offer_key, offer.lanes) {
-        blocked_by_lanes = blocked_reason.is_none();
-        blocked_reason = Some(format!(
-            "offer {offer_key} busy: {}/{} lanes in use (skipped, never queued)",
-            snapshot.offer_lane_count(&offer_key),
-            offer.lanes
-        ));
+    if blocked.is_none() && snapshot.is_offer_busy(&offer_key, offer.lanes) {
+        let why = format!(
+            "it is busy: it takes {} at a time, and {} run",
+            offer.lanes,
+            snapshot.offer_lane_count(&offer_key)
+        );
+        blocked = Some((Hurdle::Busy, why));
     }
 
     // The offer is back when the last of its blocks is gone; unknown if one has no time.
@@ -998,9 +1065,8 @@ fn evaluate_offer_pools(
 
     Ok(OfferPoolEval {
         plans,
-        blocked_reason,
+        blocked,
         blocked_by_unknown,
-        blocked_by_lanes,
         resets,
     })
 }
@@ -1046,7 +1112,7 @@ pub fn match_target(
 ) -> Result<MatchPlan> {
     let tier = order.tier.clone().unwrap_or_else(|| "eval".into());
     // Nothing can be taken, and this is why.
-    let refused = |reason: String, decision: Decision| MatchPlan {
+    let refused = |hurdle: Hurdle, reason: String, decision: Decision| MatchPlan {
         order: order.clone(),
         resolved_tier: tier.clone(),
         eligible_offers: Vec::new(),
@@ -1054,14 +1120,22 @@ pub fn match_target(
             account: account.to_owned(),
             model: model.to_owned(),
             tier: tier.clone(),
+            hurdle,
             reason,
         }],
+        free_again_at: match &decision {
+            Decision::Wait {
+                earliest_reset_at, ..
+            } => earliest_reset_at.clone(),
+            _ => None,
+        },
         decision,
         chosen_offer: None,
         planned_slot: None,
         planned_slots: Vec::new(),
     };
-    let none = |reason: String| refused(reason.clone(), Decision::NoEligible { reason });
+    let none =
+        |hurdle, reason: String| refused(hurdle, reason.clone(), Decision::NoEligible { reason });
     // The job names the account, so one that is off serves it too.
     // Without a named access, one that can run comes before one that cannot, and one that has the
     // tools the order needs before one that has none.
@@ -1074,24 +1148,25 @@ pub fn match_target(
         .min_by_key(|o| (!o.runnable, order.tools && !o.tools))
     else {
         let reason = if catalog.is_model_disallowed(account, model) {
-            format!("model {model} not allowed by models_allow on account {account}")
+            NOT_ALLOWED.to_owned()
         } else {
-            format!("no derived offer for {account}/{model}")
+            format!("the settings name no way to {account}/{model}")
         };
-        return Ok(none(reason));
+        return Ok(none(Hurdle::NotHere, reason));
     };
 
-    if let Some(reason) = static_reject_reason(&offer, order, order.tools, order.min_context_tokens)
+    if let Some((hurdle, reason)) =
+        static_reject_reason(&offer, order, order.tools, order.min_context_tokens)
     {
-        return Ok(none(reason));
+        return Ok(none(hurdle, reason));
     }
 
     if offer.quota_pools.is_empty() {
-        return Ok(none("no matching quota pool declared".to_owned()));
+        return Ok(none(Hurdle::NotHere, NO_POOL.to_owned()));
     }
 
     if let Some(reason) = site.refuses(&offer) {
-        return Ok(none(reason));
+        return Ok(none(Hurdle::NotHere, reason));
     }
 
     let readings = site.readings(&offer.quota_pools)?;
@@ -1100,7 +1175,7 @@ pub fn match_target(
     let snapshot = ledger.snapshot_readonly()?;
     let mut eval = evaluate_offer_pools(catalog, &offer, order, &obs_by_pool, &snapshot, clock())?;
 
-    if let Some(reason) = eval.blocked_reason {
+    if let Some((hurdle, reason)) = eval.blocked {
         eval.resets.sort_by_key(|(ep, _)| *ep);
         let earliest_reset_at = eval.resets.first().map(|(_, s)| s.clone());
         let decision = if eval.blocked_by_unknown {
@@ -1114,7 +1189,7 @@ pub fn match_target(
                 reason: reason.clone(),
             }
         };
-        return Ok(refused(reason, decision));
+        return Ok(refused(hurdle, reason, decision));
     }
 
     let pools: Vec<String> = eval.plans.iter().map(|p| p.pool.clone()).collect();
@@ -1125,6 +1200,7 @@ pub fn match_target(
         resolved_tier: tier.clone(),
         eligible_offers: vec![offer.clone()],
         skipped: Vec::new(),
+        free_again_at: None,
         decision: Decision::Take {
             tier,
             account: offer.account.clone(),
@@ -1152,74 +1228,73 @@ fn static_reject_reason(
     order: &Order,
     needs_tools: bool,
     min_ctx: Option<u64>,
-) -> Option<String> {
+) -> Option<(Hurdle, String)> {
+    let unfit = |why: String| Some((Hurdle::Unfit, why));
     // Review-only is declared data (access/account `review_only`), never a hardcoded account:
     // never for builds, only reviewer orders (--not-maker).
     if offer.review_only && order.not_maker.is_none() {
-        return Some("offer is review-only (needs a reviewer order with --not-maker)".into());
+        return unfit("it only reviews, and this order names no maker to review".into());
     }
     if order.runnable_only && !offer.runnable {
-        return Some("not runnable on this host".into());
+        return Some((
+            Hurdle::NotHere,
+            "it cannot be started from this machine".into(),
+        ));
     }
     if !offer.zones.contains(&order.zone) {
-        return Some(format!(
-            "zone {} not allowed on account {}",
-            order.zone, offer.account
-        ));
+        return unfit(format!("it may not see {} material", order.zone));
     }
     if !order.price_limit.allows(offer) {
-        return Some(format!(
-            "price {} exceeds limit {}",
-            offer.price_label, order.price_limit
-        ));
+        let why = match &order.price_limit {
+            PriceLimit::NothingExtra => format!("it costs extra ({})", offer.price_label),
+            limit => format!(
+                "its price ({}) is over the limit ({limit})",
+                offer.price_label
+            ),
+        };
+        return unfit(why);
     }
     if needs_tools && !offer.tools {
-        return Some("access path does not support tool use".into());
+        return unfit(
+            "it has no tools to open or write files with, and the order needs them".into(),
+        );
     }
     if let Some(kind) = order
         .inputs
         .iter()
         .find(|kind| !offer.inputs.contains(kind))
     {
-        return Some(format!("not known to read an input of kind {kind}"));
+        return unfit(format!(
+            "nothing says that it can read an input of kind {kind}"
+        ));
     }
     if let Some(min) = min_ctx {
         let have = offer.context_tokens.unwrap_or(ASSUMED_CONTEXT_TOKENS);
         if have < min {
             let known = match offer.context_tokens {
                 Some(_) => "",
-                None => " (assumed, its sheet names none)",
+                None => " (assumed, for its sheet does not say)",
             };
-            return Some(format!("context {have}{known} < required {min}"));
+            return unfit(format!(
+                "it reads {have} tokens at once{known}, and the order needs {min}"
+            ));
         }
     }
-    if let Some(not_maker) = &order.not_maker {
+    // A pool that picks the model itself cannot promise whose it will be.
+    let excluded = order.not_maker.iter().chain(&order.exclude_makers);
+    for maker in excluded {
         if offer.routed_maker {
-            return Some("routed/pool maker cannot satisfy --not-maker".into());
+            return unfit(format!(
+                "whose model answers there is not known beforehand, and {maker} is excluded"
+            ));
         }
-        if offer.maker.eq_ignore_ascii_case(not_maker)
+        if offer.maker.eq_ignore_ascii_case(maker)
             || offer
                 .possible_makers
                 .iter()
-                .any(|pm| pm.eq_ignore_ascii_case(not_maker))
+                .any(|possible| possible.eq_ignore_ascii_case(maker))
         {
-            return Some(format!("maker {} excluded by --not-maker", offer.maker));
-        }
-    }
-    if !order.exclude_makers.is_empty() {
-        // Routed/pool offers cannot prove they avoid an excluded maker.
-        if offer.routed_maker {
-            return Some("routed/pool maker cannot satisfy exclude-maker".into());
-        }
-        for ex in &order.exclude_makers {
-            if offer.maker.eq_ignore_ascii_case(ex)
-                || offer
-                    .possible_makers
-                    .iter()
-                    .any(|pm| pm.eq_ignore_ascii_case(ex))
-            {
-                return Some(format!("maker {} excluded", offer.maker));
-            }
+            return unfit(format!("its maker {} is excluded", offer.maker));
         }
     }
     None
@@ -1879,14 +1954,8 @@ model = "sonnet"
             plan.chosen_offer
         );
         assert!(plan.eligible_offers.is_empty());
-        assert!(
-            matches!(plan.decision, Decision::NoEligible { ref reason } if reason.contains("unknown capacity"))
-        );
-        assert!(
-            plan.skipped
-                .iter()
-                .any(|s| s.reason.contains("capacity unknown"))
-        );
+        assert!(matches!(plan.decision, Decision::NoEligible { .. }));
+        assert!(plan.skipped.iter().any(|s| s.hurdle == Hurdle::Unread));
 
         // Public order still matches unmetered free pools even when metered pools fail/are missing!
         let pub_o = base_order("agentic-coding");
@@ -2131,7 +2200,7 @@ shared_with = ["member"]
             plan_unmatched
                 .skipped
                 .iter()
-                .any(|s| s.reason.contains("no matching quota pool"))
+                .any(|s| s.hurdle == Hurdle::NotHere && s.reason == NO_POOL)
         );
     }
 
@@ -2224,7 +2293,7 @@ model = "allowed-m"
         assert!(
             plan.skipped
                 .iter()
-                .any(|s| s.model == "blocked-m" && s.reason.contains("models_allow"))
+                .any(|s| s.model == "blocked-m" && s.reason == NOT_ALLOWED)
         );
 
         // `offers_for_profile(None, Some("deep"))` must return only tier "deep" offers.

@@ -7,7 +7,7 @@ mod common;
 use std::path::Path;
 
 use cai_m::{
-    Catalog, Decision, Order, OrderType, PriceLimit, Zone, match_order, match_target_offer,
+    Catalog, Decision, Hurdle, Order, OrderType, PriceLimit, Zone, match_order, match_target_offer,
 };
 use caio::PoolObservation;
 use cais::{HolderProcess, Ledger, TakeOutcome, TakeRequest};
@@ -354,5 +354,74 @@ unmetered = true
             earliest_reset_at, ..
         } => assert_eq!(earliest_reset_at, None),
         other => panic!("this-tier-wait past: expected Wait, got {other:?}"),
+    }
+}
+
+/// Whoever ordered has to learn whether to come back or to change the order, and in words that
+/// need no manual.
+#[test]
+fn what_is_in_the_way_says_whether_it_passes() {
+    let (dir, catalog) = catalogue(false, |root| {
+        edit(
+            root,
+            "a/acme-main.toml",
+            "protected_reserve = 0.0",
+            "protected_reserve = 10.0",
+        );
+    });
+    let catalog = catalog.unwrap();
+    let ledger = Ledger::new(dir.path().join("state"));
+    let failed = |kind: &str| -> PoolObservation {
+        let mut broken = serde_json::to_value(reading(POOL, 0.0, None)).unwrap();
+        broken["status"] = "error".into();
+        broken["left"] = serde_json::Value::Null;
+        broken["error"] = serde_json::json!({ "kind": kind });
+        serde_json::from_value(broken).unwrap()
+    };
+    let reset = "2027-02-08T00:00:00Z";
+    for (seen, hurdle, words) in [
+        (
+            failed("timed_out"),
+            Hurdle::Unread,
+            "what is left of acme-main/plan could not be read: its program did not answer in time",
+        ),
+        // Nobody signs in by waiting.
+        (
+            failed("auth_error"),
+            Hurdle::NotHere,
+            "what is left of acme-main/plan could not be read: nobody is signed in there",
+        ),
+        (
+            reading(POOL, 0.0, Some(reset)),
+            Hurdle::UsedUp,
+            "acme-main/plan is used up until 2027-02-08T00:00:00Z",
+        ),
+        (
+            reading(POOL, 9.0, None),
+            Hurdle::UsedUp,
+            "acme-main/plan has 9% left, and 10% is kept back",
+        ),
+        (
+            reading(POOL, 10.5, Some(reset)),
+            Hurdle::UsedUp,
+            "acme-main/plan has 10.5% left until 2027-02-08T00:00:00Z, and 10% is kept back (an \
+             order counts for 1%)",
+        ),
+    ] {
+        let back = (hurdle == Hurdle::UsedUp)
+            .then(|| seen.resets_at.clone())
+            .flatten();
+        let plan = match_order(
+            &catalog,
+            &order(OrderType::NowAnyTier),
+            &[seen],
+            &ledger,
+            NOW,
+        )
+        .unwrap();
+        let offer = &plan.skipped[0];
+        assert_eq!((offer.hurdle, offer.reason.as_str()), (hurdle, words));
+        assert_eq!(plan.free_again_at, back, "{words}");
+        assert_eq!(hurdle.passes(), hurdle != Hurdle::NotHere);
     }
 }

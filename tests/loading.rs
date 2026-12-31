@@ -141,7 +141,7 @@ fn an_account_that_is_off_serves_only_a_job_that_names_it() {
     assert!(plan.eligible_offers.is_empty());
     assert_eq!(
         plan.skipped[0].reason,
-        "account acme-main is off since 2026-12-22: no login"
+        "this account is switched off since 2026-12-22: no login"
     );
 
     let named = match_target_offer(

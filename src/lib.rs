@@ -19,8 +19,8 @@ pub use kinds::{
     load_kinds_vocab, validate_kinds_vocab,
 };
 pub use order::{
-    Decision, MatchPlan, Order, OrderType, PoolCapacity, PriceLimit, Site, SkippedOffer,
-    evaluate_pool_capacity, match_first, match_order, match_order_excluding,
+    Decision, Hurdle, MatchPlan, Order, OrderType, PoolCapacity, PriceLimit, Site, SkippedOffer,
+    about, evaluate_pool_capacity, match_first, match_order, match_order_excluding,
     match_order_excluding_access, match_target, match_target_offer, offer_key_of,
 };
 pub use review::{

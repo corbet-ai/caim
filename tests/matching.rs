@@ -68,17 +68,15 @@ fn metered_pool_without_observations_fails_closed() {
     let cat = Catalog::load(&v, &a, &p).unwrap();
 
     // Default order type is NowAnyTier: a single tier whose only pool is
-    // metered and unobserved yields NoEligible ("unknown capacity"), never Take.
+    // metered and unobserved yields NoEligible, never Take.
     let plan = match_order(&cat, &order(), &[], &ledger(&dir), common::NOW).unwrap();
     assert!(plan.chosen_offer.is_none());
     assert!(
-        matches!(
-            plan.decision,
-            Decision::NoEligible { ref reason } if reason.contains("unknown capacity")
-        ),
+        matches!(plan.decision, Decision::NoEligible { .. }),
         "{:?}",
         plan.decision
     );
+    assert_eq!(plan.skipped[0].hurdle, cai_m::Hurdle::Unread);
 }
 
 #[test]
@@ -110,13 +108,11 @@ fn stale_observation_yields_no_take() {
     assert!(plan.chosen_offer.is_none());
     assert!(!matches!(plan.decision, Decision::Take { .. }));
     assert!(
-        matches!(
-            plan.decision,
-            Decision::NoEligible { ref reason } if reason.contains("unknown capacity")
-        ),
+        matches!(plan.decision, Decision::NoEligible { .. }),
         "{:?}",
         plan.decision
     );
+    assert_eq!(plan.skipped[0].hurdle, cai_m::Hurdle::Unread);
 }
 
 #[test]

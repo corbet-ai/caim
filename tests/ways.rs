@@ -241,5 +241,5 @@ fn a_model_without_a_size_in_its_sheet_takes_ordinary_orders_only() {
     let plan = fixture.matched(&order);
     assert_eq!(taken(&plan), ("sees", "ask"));
     let skipped = &plan.skipped[0].reason;
-    assert!(skipped.contains("its sheet names none"), "{skipped}");
+    assert!(skipped.contains("its sheet does not say"), "{skipped}");
 }
