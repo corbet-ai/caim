@@ -1,16 +1,15 @@
-//! Loaders and cross-validation for vendors, accounts and profiles, plus
-//! dynamic derivation of executable offers. The files belong to other repositories: they are
-//! read with `caiv`'s reader, which passes over an added field and refuses one about zones,
-//! prices or rights.
+//! Vendors, accounts and profiles, loaded and held against each other, and the executable offers
+//! derived from them. Each kind of file has one owner, whose types, loader and checks are taken
+//! here: no second copy of them. All of them are read with `caiv`'s reader, which passes over an
+//! added field and refuses one about zones, prices or rights.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use caih::{BriefViaCard, CardLaunch, HarnessCard};
 use caio::{ObserverConfig, PoolTarget};
-use caiv::{load_vendors, read};
+use caiv::load_vendors;
 use serde::{Deserialize, Serialize};
 
 use crate::kinds::KindEntry;
@@ -24,167 +23,15 @@ pub use caiv::{
 // The profile files have one owner, caip: its types and its loader.
 pub use caip::{KindProfile, ProfileCandidate, ProfileOrder, TierProfile, TierSettings};
 
-/// Commercial form of an account (a field of its file, never a separate letter).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum BillingForm {
-    Free,
-    Subscription,
-    Metered,
-    Credits,
-}
-
-impl BillingForm {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            BillingForm::Free => "free",
-            BillingForm::Subscription => "subscription",
-            BillingForm::Metered => "metered",
-            BillingForm::Credits => "credits",
-        }
-    }
-}
-
-impl fmt::Display for BillingForm {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Data confidentiality zone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Zone {
-    Public,
-    Private,
-    Confidential,
-}
-
-impl Zone {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Zone::Public => "public",
-            Zone::Private => "private",
-            Zone::Confidential => "confidential",
-        }
-    }
-}
-
-impl fmt::Display for Zone {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-fn default_capacity() -> f64 {
-    100.0
-}
-
-fn default_unit() -> String {
-    "percent".into()
-}
-
-fn default_max_age_secs() -> u64 {
-    caio::DEFAULT_MAX_AGE_SECS
-}
+// The account files have one owner, caia: its types, its loader and its checks. How secret a
+// piece of work is comes from caiz, by way of caia.
+pub use caia::{Account, AccountFloor, BillingForm, Off, PoolDecl, Zone};
 
 /// Seconds of a launch that neither the access nor a card limits.
 const DEFAULT_TIMEOUT_SECS: u64 = 1800;
 
 fn default_retry_after_secs() -> u64 {
     300
-}
-
-/// Account-level floor optionally scoped to specific model ids.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AccountFloor {
-    pub kind: String,
-    pub meter: caio::MeterKind,
-    pub min_percent: f64,
-    #[serde(default)]
-    pub models: Vec<String>,
-}
-
-/// One quota pool declared on an account (`accounts/<account>.toml`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PoolDecl {
-    pub id: String,
-    #[serde(default)]
-    pub quota_groups: Vec<String>,
-    #[serde(default = "default_unit")]
-    pub unit: String,
-    #[serde(default = "default_capacity")]
-    pub capacity: f64,
-    #[serde(default)]
-    pub protected_reserve: f64,
-    #[serde(default = "default_max_age_secs")]
-    pub max_age_secs: u64,
-    #[serde(default)]
-    pub unmetered: bool,
-    /// Declared parallel lanes for offers on this pool (0 = unlimited).
-    #[serde(default)]
-    pub lanes: u32,
-    #[serde(default)]
-    pub shared_with: Vec<String>,
-    #[serde(default)]
-    pub observer: Option<ObserverConfig>,
-    /// Declared cooldown in seconds when a quota refusal reports no reset time.
-    #[serde(default)]
-    pub retry_after_secs: Option<u64>,
-    /// Day the facts here were read, `YYYY-MM-DD`; kept for the owner of the format, unused here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub as_of: Option<String>,
-    /// Where they were read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-}
-
-/// An account that is switched off: never offered by itself, not even as the only one; a job
-/// may still name it ([`crate::match_target_offer`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Off {
-    /// Day it was switched off, `YYYY-MM-DD`.
-    pub since: String,
-    /// Why.
-    pub reason: String,
-}
-
-/// Account and entitlement declaration (`accounts/<account>.toml`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Account {
-    #[serde(skip)]
-    pub name: String,
-    pub title: String,
-    pub vendor: String,
-    pub form: BillingForm,
-    #[serde(default)]
-    pub zones: Vec<Zone>,
-    #[serde(default)]
-    pub enabled_access: Vec<String>,
-    #[serde(default)]
-    pub models_allow: Vec<String>,
-    #[serde(default)]
-    pub notes: String,
-    /// Review-only account (Astra): never for builds, only reviewer orders. Pure data.
-    #[serde(default)]
-    pub review_only: bool,
-    /// Present: the account is off.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub off: Option<Off>,
-    #[serde(default)]
-    pub pools: Vec<PoolDecl>,
-    /// Declared cooldown in seconds when a quota refusal reports no reset time.
-    #[serde(default)]
-    pub retry_after_secs: Option<u64>,
-    /// Meter floors required before this account serves matching order kinds.
-    #[serde(default)]
-    pub floors: Vec<AccountFloor>,
-    /// Day the facts here were read, `YYYY-MM-DD`; kept for the owner of the format, unused here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub as_of: Option<String>,
-    /// Where they were read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
 }
 
 /// Derived executable offer (computed at runtime, never stored).
@@ -275,7 +122,7 @@ impl Catalog {
         profiles: Option<&Path>,
     ) -> Result<Self> {
         let vendors = vendors.map_or_else(caiv::built_in_vendors, load_vendors)?;
-        let accounts = accounts.map_or_else(|| Ok(BTreeMap::new()), load_accounts)?;
+        let accounts = accounts.map_or_else(|| Ok(BTreeMap::new()), caia::load_accounts)?;
         let profiles = profiles.map_or_else(caip::Profiles::undeclared, caip::load_profiles)?;
         let catalog = Self {
             vendors,
@@ -326,102 +173,36 @@ impl Catalog {
             }
         }
 
-        // 2. Validate accounts (vendor exists, access exists, globally unique pool ids).
-        let mut pool_ids = HashSet::new();
-        for account in self.accounts.values() {
-            let Some(vendor) = self.vendors.get(&account.vendor) else {
-                bail!(
-                    "account {}: unknown vendor {:?}",
-                    account.name,
-                    account.vendor
-                );
+        // 2. The accounts, by their owner's rules: vendor, accesses and models are declared, pool
+        // ids stand once, reserves and floors make sense.
+        let of_vendors =
+            |ids: fn(&Vendor) -> HashSet<String>| -> BTreeMap<String, HashSet<String>> {
+                self.vendors
+                    .iter()
+                    .map(|(name, v)| (name.clone(), ids(v)))
+                    .collect()
             };
-            let v_access: HashSet<&str> = vendor.access.iter().map(|a| a.id.as_str()).collect();
-            for aid in &account.enabled_access {
-                if !v_access.contains(aid.as_str()) {
-                    bail!(
-                        "account {}: enabled_access {:?} not declared on vendor {}",
-                        account.name,
-                        aid,
-                        vendor.name
-                    );
-                }
-            }
-            let v_models: HashSet<&str> = vendor.models.iter().map(|m| m.id.as_str()).collect();
-            for mid in &account.models_allow {
-                if !v_models.contains(mid.as_str()) {
-                    bail!(
-                        "account {}: models_allow {:?} not declared on vendor {}",
-                        account.name,
-                        mid,
-                        vendor.name
-                    );
-                }
-            }
-            for f in &account.floors {
-                validate_floor(&f.kind, f.min_percent, &format!("account {}", account.name))?;
-            }
-            for pool in &account.pools {
-                if !pool_ids.insert(pool.id.as_str()) {
-                    bail!("duplicate pool id {:?} across accounts", pool.id);
-                }
-                if pool.protected_reserve < 0.0 || !pool.protected_reserve.is_finite() {
-                    bail!(
-                        "account {}: pool {} has invalid protected_reserve",
-                        account.name,
-                        pool.id
-                    );
-                }
-                if pool.capacity < 0.0 || !pool.capacity.is_finite() {
-                    bail!(
-                        "account {}: pool {} has invalid capacity",
-                        account.name,
-                        pool.id
-                    );
-                }
-                if pool.max_age_secs == 0 {
-                    bail!(
-                        "account {}: pool {} has max_age_secs = 0 (must be > 0)",
-                        account.name,
-                        pool.id
-                    );
-                }
-                let mut seen_shared = HashSet::new();
-                for other in &pool.shared_with {
-                    if !self.accounts.contains_key(other) {
-                        bail!(
-                            "account {}: pool {} shared_with unknown account {:?}",
-                            account.name,
-                            pool.id,
-                            other
-                        );
-                    }
-                    if other == &account.name {
-                        bail!(
-                            "account {}: pool {} shared_with must not list owning account",
-                            account.name,
-                            pool.id
-                        );
-                    }
-                    if !seen_shared.insert(other.as_str()) {
-                        bail!(
-                            "account {}: pool {} has duplicate shared_with {:?}",
-                            account.name,
-                            pool.id,
-                            other
-                        );
-                    }
-                }
-                if let Some(obs) = &pool.observer
-                    && !obs.argv.is_empty()
-                {
-                    validate_argv_template(
-                        &obs.argv,
-                        BriefVia::Stdin,
-                        &format!("account {} pool {} observer", account.name, pool.id),
-                    )?;
-                }
-            }
+        let kinds: HashSet<String> = vocab_ids
+            .iter()
+            .map(|id| (*id).to_owned())
+            .chain(self.kinds.keys().cloned())
+            .collect();
+        let wrong = caia::validate_accounts(
+            &self.accounts,
+            &of_vendors(|v| v.access.iter().map(|a| a.id.clone()).collect()),
+            &of_vendors(|v| v.models.iter().map(|m| m.id.clone()).collect()),
+            &kinds,
+        );
+        if !wrong.is_empty() {
+            bail!("{}", wrong.join("; "));
+        }
+        // `serves` says for whom an account works. The matcher is not told who asks, so it cannot
+        // hold to that, and a right that is not held to must not be passed over in silence.
+        if let Some(account) = self.accounts.values().find(|a| a.serves.is_some()) {
+            bail!(
+                "account {}: `serves` is a right the matcher cannot hold to yet",
+                account.name
+            );
         }
 
         // 3. Cross-check order.toml: its accounts exist (caip validated self-contained rules).
@@ -948,33 +729,4 @@ fn build_offer(
         tier,
         status,
     }
-}
-
-/// Read one data file of another repository: see [`caiv::read`].
-fn read_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    read::parse(&text)
-        .with_context(|| format!("parse {}", path.display()))?
-        .accept(path, false)
-        .map_err(anyhow::Error::msg)
-}
-
-fn load_accounts(dir: &Path) -> Result<BTreeMap<String, Account>> {
-    let mut out = BTreeMap::new();
-    for entry in std::fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))? {
-        let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-            continue;
-        }
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .context("account file stem")?
-            .to_owned();
-        let mut a: Account = read_file(&path)?;
-        a.name = name.clone();
-        out.insert(name, a);
-    }
-    Ok(out)
 }
